@@ -1,0 +1,16 @@
+.venv/
+.oracle-venv/
+.oracle-060-venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.hypothesis/
+htmlcov/
+dist/
+build/
+*.egg-info/
+.tmp_*

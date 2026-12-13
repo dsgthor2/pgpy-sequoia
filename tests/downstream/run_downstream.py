@@ -1,0 +1,75 @@
+"""Harness to validate pgpy-sequoia against pinned downstream suites in a throwaway env.
+
+NOTE: Do not invoke without explicit approval to execute third-party test suites.
+"""
+
+from __future__ import annotations
+
+import argparse
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+
+PINNED_TARGETS = {
+    "apprise": {
+        "repo": "https://github.com/caronc/apprise.git",
+        "tests": [
+            "test/test_utils_pgp.py",
+            "test/test_plugin_email.py",
+            "test/test_plugin_deltachat.py",
+        ],
+    },
+    "gemato": {
+        "repo": "https://github.com/gentoo/gemato.git",
+        "tests": ["tests/test_openpgp.py"],
+    },
+}
+
+
+def run_target(name: str, wheel_path: Path, commit: str | None) -> int:
+    uv = shutil.which("uv")
+    git = shutil.which("git")
+    if uv is None or git is None:
+        raise RuntimeError("uv and git are required")
+    spec = PINNED_TARGETS[name]
+    with tempfile.TemporaryDirectory(prefix=f"pgpy-downstream-{name}-") as tmp:
+        tmp_path = Path(tmp)
+        repo_dir = tmp_path / name
+        subprocess.run([git, "clone", "--depth", "1", spec["repo"], str(repo_dir)], check=True)
+        if commit:
+            subprocess.run(
+                [git, "-C", str(repo_dir), "fetch", "--depth", "1", "origin", commit],
+                check=True,
+            )
+            subprocess.run([git, "-C", str(repo_dir), "checkout", commit], check=True)
+        venv_dir = tmp_path / "venv"
+        subprocess.run([uv, "venv", str(venv_dir)], check=True)
+        win_py = venv_dir / "Scripts/python.exe"
+        py = win_py if win_py.exists() else venv_dir / "bin/python"
+        subprocess.run(
+            [uv, "pip", "install", "--python", str(py), str(repo_dir), "pytest"],
+            check=True,
+        )
+        subprocess.run(
+            [uv, "pip", "install", "--python", str(py), "--force-reinstall", str(wheel_path)],
+            check=True,
+        )
+        proc = subprocess.run([str(py), "-m", "pytest", *spec["tests"]], cwd=repo_dir, check=False)
+        return proc.returncode
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("target", choices=sorted(PINNED_TARGETS))
+    parser.add_argument("--wheel", type=Path, required=True)
+    parser.add_argument("--commit", default=None)
+    parser.add_argument("--i-approve-third-party-exec", action="store_true", required=True)
+    args = parser.parse_args()
+    return run_target(args.target, args.wheel, args.commit)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,14 @@
+site_name: pgpy-sequoia
+site_description: A maintained PGPy-compatible OpenPGP library over Sequoia PGP with post-quantum support
+repo_url: https://github.com/dsgthor2/pgpy-sequoia
+theme:
+  name: material
+nav:
+  - Home: index.md
+  - Quick Start & Migration: migration.md
+  - Python 3.13 & imghdr Fix: python-313.md
+  - API Compatibility Matrix: api-matrix.md
+  - Behaviour Differences & Policy: differences.md
+  - Post-Quantum OpenPGP: post-quantum.md
+  - Security Model & Threat Model: security-model.md
+  - Changelog: ../CHANGELOG.md
