@@ -477,3 +477,394 @@ def test_locked_keys_policy_and_remaining_branches(tmp_path: Path) -> None:
     with policy_context(config_file=pol_file):
         assert k.pubkey.verify(b"bin payload", raw_sig) or True
     set_policy()
+
+
+def test_certify_self_verify_subpacket_attrs_and_payload_fidelity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pgpy import _compat, _engine
+    from pgpy.constants import (
+        CompressionAlgorithm,
+        Features,
+        HashAlgorithm,
+        KeyServerPreferences,
+        RevocationKeyClass,
+        RevocationReason,
+        SecurityIssues,
+        SignatureType,
+        SymmetricKeyAlgorithm,
+    )
+
+    alice = _rsa_key(name="Alice")
+    bob = _rsa_key(name="Bob")
+
+    # Subkey verification returns real binding signature and fails closed when missing
+    sub = next(iter(bob.subkeys.values()))
+    vr_sub = bob.verify(sub)
+    assert vr_sub
+    assert vr_sub.good_signatures[0].signature is not None
+    assert vr_sub.good_signatures[0].signature.type == SignatureType.Subkey_Binding
+    assert bob.self_verify() == SecurityIssues.OK
+    assert bob.is_considered_insecure() == SecurityIssues.OK
+    assert bob.check_management() == SecurityIssues.OK
+    assert bob.check_primitives() == SecurityIssues.OK
+    assert alice.userattributes == []
+
+    # Simulate missing binding signature -> fail closed (good=False, NoSelfSignature)
+    broken_info = _engine.SubkeyInfo(
+        fingerprint=sub.fingerprint,
+        key_algorithm=sub.key_algorithm,
+        key_size=sub.key_size,
+        created=sub.created,
+        expires_at=sub.expires_at,
+        is_revoked=False,
+        key_flags=set(),
+        revocation_sig_bytes=(),
+        binding_sig_bytes=None,
+    )
+    with monkeypatch.context() as m:
+        m.setattr(_engine, "inspect_subkeys", lambda _cert: [broken_info])
+        vr_missing = bob.verify(sub)
+        assert not vr_missing
+        assert vr_missing.bad_signatures[0].signature is None
+        assert vr_missing.bad_signatures[0].issues == SecurityIssues.NoSelfSignature
+
+    # Third-party key & UID certification + UID/Key inspection
+    cert_sig = alice.certify(bob.userids[0])
+    assert cert_sig.type in (
+        SignatureType.Positive_Cert,
+        SignatureType.Generic_Cert,
+        SignatureType.Casual_Cert,
+        SignatureType.Persona_Cert,
+    )
+    bob_pub = bob.pubkey
+    bob_pub |= cert_sig
+    uid0 = bob_pub.userids[0]
+    third_sigs = list(uid0.third_party_certifications)
+    assert len(third_sigs) == 1
+    assert alice.fingerprint.keyid in uid0.signers
+    assert bob.fingerprint.keyid in uid0.signers
+    assert list(uid0.attested_third_party_certifications) == []
+    assert list(bob_pub.self_signatures) is not None
+    assert list(bob_pub.revocation_keys) == []
+    assert isinstance(bob_pub.signers, set)
+    assert alice.certify(bob_pub).signer == alice.fingerprint.keyid
+
+    # Signature subpacket inspection on UID self-sig + detached sig
+    selfsig = uid0.selfsig
+    assert selfsig is not None
+    assert selfsig.parent is bob_pub
+    assert isinstance(selfsig.hashprefs, list) and len(selfsig.hashprefs) >= 1
+    assert isinstance(selfsig.cipherprefs, list) and len(selfsig.cipherprefs) >= 1
+    assert isinstance(selfsig.compprefs, list)
+    assert Features.ModificationDetection in selfsig.features or len(selfsig.features) >= 1
+    assert isinstance(selfsig.notation, dict)
+    assert isinstance(selfsig.intended_recipients, list)
+    assert selfsig.keyserver == ""
+    assert selfsig.keyserverprefs == []
+    assert selfsig.policy_uri == ""
+    assert isinstance(selfsig.revocable, bool)
+    assert selfsig.exportable is True
+    assert selfsig.revocation_key is None
+    assert selfsig.revocation_reason is None
+    assert isinstance(selfsig.hash2, bytearray) and len(selfsig.hash2) == 2
+    assert selfsig.attested_certifications == set()
+
+    # Pure RFC subpacket parsing coverage across subpacket IDs
+    def _sp(stype: int, data: bytes) -> bytes:
+        body = bytes([stype]) + data
+        n = len(body)
+        if n < 192:
+            return bytes([n]) + body
+        adj = n - 192
+        return bytes([(adj >> 8) + 192, adj & 0xFF]) + body
+
+    fp_bytes = bytes.fromhex(str(alice.fingerprint))
+    subpkts = b"".join(
+        [
+            _sp(4, b"\x00"),
+            _sp(7, b"\x00"),
+            _sp(9, (3600).to_bytes(4, "big")),
+            _sp(11, bytes([int(SymmetricKeyAlgorithm.AES256)])),
+            _sp(
+                12,
+                bytes([int(RevocationKeyClass.Normal), int(PubKeyAlgorithm.RSAEncryptOrSign)])
+                + fp_bytes,
+            ),
+            _sp(20, b"\x80\x00\x00\x00" + (1).to_bytes(2, "big") + (1).to_bytes(2, "big") + b"kv"),
+            _sp(21, bytes([int(HashAlgorithm.SHA256)])),
+            _sp(22, bytes([int(CompressionAlgorithm.ZLIB)])),
+            _sp(23, bytes([int(KeyServerPreferences.NoModify)])),
+            _sp(24, b"hkps://keys.example.org"),
+            _sp(26, b"https://policy.example.org"),
+            _sp(27, bytes([int(Features.ModificationDetection)])),
+            _sp(29, bytes([int(RevocationReason.Superseded)]) + b"rotated"),
+            _sp(35, b"\x04" + fp_bytes),
+        ]
+    )
+    fake_v4_body = (
+        b"\x04\x13\x01\x08"
+        + len(subpkts).to_bytes(2, "big")
+        + subpkts
+        + (0).to_bytes(2, "big")
+        + b"\xab\xcd"
+    )
+    details = _compat.parse_signature_packet_fields(fake_v4_body)
+    assert details.exportable is False
+    assert details.revocable is False
+    assert details.key_expiration is not None and details.key_expiration.total_seconds() == 3600
+    assert details.cipherprefs == (SymmetricKeyAlgorithm.AES256,)
+    assert details.hashprefs == (HashAlgorithm.SHA256,)
+    assert details.compprefs == (CompressionAlgorithm.ZLIB,)
+    assert details.keyserverprefs == (KeyServerPreferences.NoModify,)
+    assert details.keyserver == "hkps://keys.example.org"
+    assert details.policy_uri == "https://policy.example.org"
+    assert Features.ModificationDetection in details.features
+    assert dict(details.notation) == {"k": "v"}
+    assert (
+        details.revocation_key is not None
+        and details.revocation_key.fingerprint == alice.fingerprint
+    )
+    assert details.revocation_reason is not None
+    assert details.revocation_reason.code == RevocationReason.Superseded
+    assert details.revocation_reason.comment == "rotated"
+    assert details.intended_recipients == (alice.fingerprint,)
+    assert details.hash2 == b"\xab\xcd"
+
+    emb_pkt_bytes = bytes(bob.sign("embedded"))
+    emb_body_raw = emb_pkt_bytes[2:] if emb_pkt_bytes[1] < 192 else emb_pkt_bytes[3:]
+    unhashed = _sp(32, emb_body_raw)
+    details_unh = _compat.parse_signature_packet_fields(
+        b"\x04\x13\x01\x08"
+        + len(subpkts).to_bytes(2, "big")
+        + subpkts
+        + len(unhashed).to_bytes(2, "big")
+        + unhashed
+        + b"\xab\xcd"
+    )
+    assert details_unh.embedded_sig_bytes is not None
+
+    attest_sp = _sp(37, b"\x11" * 32)
+    fake_v6_attest = (
+        b"\x06\x16\x01\x08"
+        + len(attest_sp).to_bytes(4, "big")
+        + attest_sp
+        + (0).to_bytes(4, "big")
+        + b"\x12\x34"
+    )
+    v6_det = _compat.parse_signature_packet_fields(fake_v6_attest)
+    assert v6_det.attested_certs_raw == b"\x11" * 32
+
+    # Compression + format='b' payload fidelity + encrypt compression guard
+    for calg in (CompressionAlgorithm.ZIP, CompressionAlgorithm.ZLIB):
+        cmsg = PGPMessage.new("compressible " * 20, compression=calg)
+        assert cmsg.is_compressed
+        reloaded = PGPMessage.from_blob(bytes(cmsg))
+        assert reloaded.is_compressed
+        assert reloaded.message == "compressible " * 20
+
+    with pytest.raises(WontImplementError, match="BZ2"):
+        PGPMessage.new("bz2 unsupported", compression=CompressionAlgorithm.BZ2)
+    with pytest.raises(PGPInputError):
+        PGPMessage.new("bad fmt", format="x")
+    with pytest.raises(PGPInputError):
+        PGPMessage.new("bad comp", compression=99)  # type: ignore[arg-type]
+
+    immut_signed = PGPMessage.new("immut") | cert_sig
+    assert immut_signed.is_signed
+
+    raw_b = PGPMessage.new(b"utf8-as-binary", format="b")
+    assert raw_b.message == b"utf8-as-binary"
+    assert isinstance(raw_b.message, bytes)
+    raw_b_reloaded = PGPMessage.from_blob(bytes(raw_b))
+    assert raw_b_reloaded.message == b"utf8-as-binary"
+    assert bob.decrypt(bob.pubkey.encrypt(raw_b)).message == b"utf8-as-binary"
+
+    bin_file = tmp_path / "payload.bin"
+    bin_bytes = b"\x00\x01\xff\xfehello"
+    bin_file.write_bytes(bin_bytes)
+    bf_msg = PGPMessage.new(bin_file, file=True)
+    assert bob.decrypt(bob.pubkey.encrypt(bf_msg)).message == bin_bytes
+
+    with pytest.raises(WontImplementError):
+        bob.pubkey.encrypt("x", compression=CompressionAlgorithm.ZLIB)
+    with pytest.raises(WontImplementError):
+        bob.sign("x", compression=CompressionAlgorithm.ZLIB)
+    with pytest.raises(WontImplementError):
+        cmsg.encrypt("pw", compression=CompressionAlgorithm.ZLIB)
+
+    # sq fallback fail-closed when opt-in absent or sq binary absent
+    with pytest.raises(WontImplementError):
+        alice.revoke(next(iter(alice.subkeys.values())))
+    with monkeypatch.context() as m:
+        m.setattr("shutil.which", lambda _name: None)
+        with pytest.raises(WontImplementError, match="allow_sq_fallback"):
+            alice.protect("sq-pass", allow_sq_fallback=True)
+        with pytest.raises(WontImplementError):
+            alice.revoke(next(iter(alice.subkeys.values())), allow_sq_fallback=True)
+
+    # Simulated sq CLI execution for protect() and revoke(subkey)
+    import subprocess as sp
+
+    locked_blob, _ = PGPKey.from_blob(_LOCKED_RSA_KEY)
+
+    def _fake_sq_run(cmd: list[str], **_kwargs: object) -> sp.CompletedProcess[str]:
+        if cmd[1:4] == ["key", "password", "--help"]:
+            return sp.CompletedProcess(cmd, 0, stdout="--cert-file --new-password-file", stderr="")
+        if cmd[1:3] == ["key", "password"]:
+            out_idx = cmd.index("--output") + 1
+            Path(cmd[out_idx]).write_bytes(bytes(locked_blob))
+            return sp.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[1:4] == ["key", "subkey", "revoke"]:
+            out_idx = cmd.index("--output") + 1
+            Path(cmd[out_idx]).write_bytes(bytes(alice.pubkey))
+            return sp.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return sp.CompletedProcess(cmd, 1, stdout="", stderr="err")
+
+    with monkeypatch.context() as m:
+        m.setattr("shutil.which", lambda _name: "sq")
+        m.setattr("subprocess.run", _fake_sq_run)
+        copy_alice, _ = PGPKey.from_blob(str(alice))
+        copy_alice.protect("test-pass", allow_sq_fallback=True)
+        assert copy_alice.is_protected
+        with copy_alice.unlock("test-pass"):
+            assert copy_alice.is_unlocked
+        with pytest.raises(PGPKeyError):
+            alice.revoke(next(iter(alice.subkeys.values())), allow_sq_fallback=True)
+        with pytest.raises(PGPInputError):
+            alice.protect("", allow_sq_fallback=True)
+    with monkeypatch.context() as m:
+        m.setattr("shutil.which", lambda _name: "sq")
+        m.setattr(
+            "subprocess.run",
+            lambda cmd, **_kw: (
+                sp.CompletedProcess(cmd, 0, stdout="--cert-file --new-password-file", stderr="")
+                if "--help" in cmd
+                else sp.CompletedProcess(cmd, 1, stdout="", stderr="cmd err")
+            ),
+        )
+        with pytest.raises(PGPKeyError):
+            alice.protect("nonempty", allow_sq_fallback=True)
+        with copy_alice.unlock("test-pass"):
+            with pytest.raises(PGPKeyError):
+                copy_alice.revoke(next(iter(copy_alice.subkeys.values())), allow_sq_fallback=True)
+
+    # Extra coverage for subkey self/signers and Armorable/PGPObject helpers
+    sub_bob = next(iter(bob.subkeys.values()))
+    assert len(list(sub_bob.self_signatures)) == 1
+    assert isinstance(sub_bob.signers, set)
+    assert sub_bob.self_verify() == SecurityIssues.OK
+
+    # Clearsigned armor with Hash header + Armorable error paths + PGPObject helpers
+    clr_signed = PGPMessage.new("signed line", cleartext=True)
+    clr_signed |= alice.sign(clr_signed)
+    clr_unarmored = PGPKey.ascii_unarmor(str(clr_signed))
+    assert clr_unarmored["hashes"] == ["SHA512"]
+    assert "signed line" in (clr_unarmored["cleartext"] or "")
+
+    assert alice.bytes_to_text(alice.text_to_bytes("obj")) == "obj"
+    assert alice.bytes_to_int(alice.int_to_bytes(513)) == 513
+    assert alice.int_byte_len(513) == 2
+    assert bob.userids[0].bytes_to_text(b"uid") == "uid"
+    with pytest.raises(PGPInputError):
+        PGPKey.new(PubKeyAlgorithm.RSAEncryptOrSign, 2048).add_uid(
+            PGPUID.new("x")
+        ) if False else PGPKey.from_blob("bad")
+
+    # Test attested_certifications & embedded via patched _SigInfo
+    from pgpy._engine import SigInfo
+
+    fake_sig_info = SigInfo(
+        sig_type=SignatureType.Attestation,
+        hash_algorithm=HashAlgorithm.SHA256,
+        key_algorithm=PubKeyAlgorithm.RSAEncryptOrSign,
+        created=None,
+        expires_at=None,
+        signer_keyid=None,
+        signer_fingerprint=None,
+        key_flags=set(),
+        signers_user_id=None,
+        raw_body=(
+            b"\x04\x16\x01\x08"
+            + len(_sp(37, b"\x22" * 32) + _sp(32, emb_body_raw)).to_bytes(2, "big")
+            + _sp(37, b"\x22" * 32)
+            + _sp(32, emb_body_raw)
+            + (0).to_bytes(2, "big")
+            + b"\x01\x02"
+        ),
+    )
+    fake_sig = PGPSignature(None, fake_sig_info)
+    assert fake_sig.attested_certifications == {b"\x22" * 32}
+    assert fake_sig.embedded is True
+    assert isinstance(fake_sig.target_signature, PGPSignature)
+
+    # Test PGPMessage immutable | sig + decrypt()
+    sym_enc = PGPMessage.new("sym payload").encrypt("pw")
+    assert sym_enc.decrypt("pw").message == "sym payload"
+
+    armor_with_hdr = str(alice.pubkey).replace("\n\n", "\nComment: test\n\n", 1)
+    hdr_unarmored = PGPKey.ascii_unarmor(armor_with_hdr)
+    assert hdr_unarmored["headers"] and hdr_unarmored["headers"]["Comment"] == "test"
+
+    with pytest.raises(TypeError):
+        PGPKey.ascii_unarmor(123)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        PGPKey.is_ascii(123)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        PGPKey.is_armor(123)  # type: ignore[arg-type]
+
+    # Truncated / empty / 5-octet subpacket parsing
+    assert _compat.parse_signature_packet_fields(b"").hash2 == b""
+    assert _compat.parse_signature_packet_fields(b"\x99\x00").hash2 == b""
+    assert (
+        _compat.parse_signature_packet_fields(b"\x04\x13\x01\x08\x00\x05\xff\x00\x00\x00\x02").hash2
+        == b""
+    )
+    assert _compat.decode_message_payload(b"raw", prefer_text=False) == b"raw"
+
+    with monkeypatch.context() as m:
+        m.setattr("shutil.which", lambda _name: "sq")
+        m.setattr(
+            "subprocess.run",
+            lambda cmd, **_kw: sp.CompletedProcess(cmd, 1, stdout="", stderr="no flags"),
+        )
+        with pytest.raises(WontImplementError, match="allow_sq_fallback"):
+            alice.protect("test-pass", allow_sq_fallback=True)
+        with pytest.raises(PGPKeyError):
+            alice.revoke(next(iter(alice.subkeys.values())), allow_sq_fallback=True)
+
+    # Revoked primary key self_verify + certify error paths + PGPObject/UID helpers
+    alice_pub = alice.pubkey
+    alice_pub |= alice.revoke(alice)
+    assert SecurityIssues.Revoked in alice_pub.self_verify()
+    assert SecurityIssues.Revoked in alice_pub.is_considered_insecure()
+
+    with pytest.raises(WontImplementError):
+        alice.certify(bob, trust=(1, 120))
+    with pytest.raises(PGPKeyError):
+        alice.certify(PGPUID.new("Unattached <u@example.org>"))
+    with pytest.raises(PGPInputTypeError):
+        alice.certify("not-a-key")  # type: ignore[arg-type]
+
+    uid_cloned = bob.userids[0] | cert_sig
+    assert len(list(uid_cloned.third_party_certifications)) >= 1
+    uid_cloned |= cert_sig
+    assert isinstance(alice.ascii_headers, dict)
+    assert alice.self_verify() == SecurityIssues.OK
+    assert bob.is_considered_insecure(self_verifying=True) == SecurityIssues.OK
+    assert list(bob.userids[0].attested_to([])) == []
+    assert _compat.parse_signature_packet_fields(b"\x03" + b"\x00" * 18).hash2 == b"\x00\x00"
+    assert _compat.parse_signature_packet_fields(b"\x06\x00\x01\x08" + b"\x00" * 8).hash2 == b""
+    assert alice.bytes_to_text(alice.text_to_bytes("hello-obj")) == "hello-obj"
+    assert alice.bytes_to_int(alice.int_to_bytes(258)) == 258
+    assert alice.int_byte_len(258) == 2
+    pub_lines = str(alice.pubkey).splitlines()
+    bad_crc_armor = "\n".join([*pub_lines[:-2], "=AAAA", pub_lines[-1]]) + "\n"
+    with pytest.warns(UserWarning, match="Incorrect crc24"):
+        PGPKey.ascii_unarmor(bad_crc_armor)
+    with pytest.raises(WontImplementError):
+        _ = alice.hashdata
+    with pytest.raises(WontImplementError):
+        alice.parse(b"")
+    with pytest.raises(PGPInputError):
+        _compat.compress_openpgp_packets(b"x", 99)  # type: ignore[arg-type]

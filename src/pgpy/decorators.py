@@ -1,3 +1,4 @@
+# pgpy-sequoia shim
 """PGPy-compatible decorator shims (passthrough implementations)."""
 
 from __future__ import annotations

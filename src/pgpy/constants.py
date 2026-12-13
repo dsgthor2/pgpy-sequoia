@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 from enum import Enum, Flag, IntEnum, IntFlag
+from typing import Any
+
+from .errors import not_implemented
+from .types import FlagEnum
 
 
 class PubKeyAlgorithm(IntEnum):
@@ -222,6 +226,7 @@ class S2KGNUExtension(IntEnum):
 class SecurityIssues(IntFlag):
     """Key/signature verification issue flags (PGPy-compatible bitmask)."""
 
+    OK = 0
     WrongSig = 1
     Expired = 2
     Disabled = 4
@@ -267,12 +272,86 @@ class TrustLevel(IntEnum):
     Ultimate = 6
 
 
+class _CurvePlaceholder:
+    """Curve placeholder matching PGPy curve class attributes while gating direct crypto ops."""
+
+    name: str = ""
+    key_size: int = 0
+    group_order: int = 0
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        del args, kwargs
+        raise not_implemented(
+            f"pgpy.constants.{self.name or type(self).__name__}",
+            "direct curve primitives are handled internally by Sequoia PGP",
+        )
+
+
+class X25519(_CurvePlaceholder):
+    """Curve25519 ECDH placeholder matching PGPy's ``constants.X25519``."""
+
+    name = "X25519"
+    key_size = 256
+
+
+class Ed25519(_CurvePlaceholder):
+    """Ed25519 placeholder matching PGPy's ``constants.Ed25519``."""
+
+    name = "ed25519"
+    key_size = 256
+
+
+class BrainpoolP256R1(_CurvePlaceholder):
+    """Brainpool P-256 placeholder matching PGPy's ``constants.BrainpoolP256R1``."""
+
+    name = "brainpoolP256r1"
+    key_size = 256
+
+
+class BrainpoolP384R1(_CurvePlaceholder):
+    """Brainpool P-384 placeholder matching PGPy's ``constants.BrainpoolP384R1``."""
+
+    name = "brainpoolP384r1"
+    key_size = 384
+
+
+class BrainpoolP512R1(_CurvePlaceholder):
+    """Brainpool P-512 placeholder matching PGPy's ``constants.BrainpoolP512R1``."""
+
+    name = "brainpoolP512r1"
+    key_size = 512
+
+
+SAFE_CURVES: set[EllipticCurveOID] = {
+    EllipticCurveOID.Ed25519,
+    EllipticCurveOID.Curve25519,
+}
+
+MINIMUM_ASYMMETRIC_KEY_LENGTHS: dict[PubKeyAlgorithm, int | set[EllipticCurveOID]] = {
+    PubKeyAlgorithm.RSAEncryptOrSign: 2048,
+    PubKeyAlgorithm.RSASign: 2048,
+    PubKeyAlgorithm.ElGamal: 2048,
+    PubKeyAlgorithm.DSA: 2048,
+    PubKeyAlgorithm.ECDSA: SAFE_CURVES,
+    PubKeyAlgorithm.EdDSA: SAFE_CURVES,
+    PubKeyAlgorithm.ECDH: SAFE_CURVES,
+}
+
+
 __all__ = [
+    "MINIMUM_ASYMMETRIC_KEY_LENGTHS",
+    "SAFE_CURVES",
+    "X25519",
     "Backend",
+    "BrainpoolP256R1",
+    "BrainpoolP384R1",
+    "BrainpoolP512R1",
     "CompressionAlgorithm",
     "ECPointFormat",
+    "Ed25519",
     "EllipticCurveOID",
     "Features",
+    "FlagEnum",
     "HashAlgorithm",
     "ImageEncoding",
     "KeyFlags",

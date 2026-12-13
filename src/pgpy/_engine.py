@@ -9,11 +9,9 @@ into ``pgpy.errors.PGPError`` subclasses without exposing secret material.
 from __future__ import annotations
 
 import os
-import tempfile
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 import pysequoia as sq
 from pysequoia import packet as sq_packet
@@ -21,11 +19,13 @@ from pysequoia import packet as sq_packet
 from ._compat import Fingerprint, is_clearsigned_blob, parse_clearsigned_blob
 from ._policy import LEGACY_ALGORITHMS_TOML, PolicyConfig, get_policy_config
 from .constants import (
+    MINIMUM_ASYMMETRIC_KEY_LENGTHS,
     EllipticCurveOID,
     HashAlgorithm,
     KeyFlags,
     PubKeyAlgorithm,
     RevocationReason,
+    SecurityIssues,
     SignatureType,
 )
 from .errors import (
@@ -109,8 +109,7 @@ _SIG_TYPE_MAP: dict[str, SignatureType] = {
 }
 
 
-@dataclass(frozen=True)
-class SubkeyInfo:
+class SubkeyInfo(NamedTuple):
     """Metadata extracted from a subkey packet and its binding/revocation signatures."""
 
     fingerprint: Fingerprint
@@ -121,10 +120,10 @@ class SubkeyInfo:
     is_revoked: bool
     key_flags: set[KeyFlags]
     revocation_sig_bytes: tuple[bytes, ...]
+    binding_sig_bytes: bytes | None = None
 
 
-@dataclass(frozen=True)
-class UserIDInfo:
+class UserIDInfo(NamedTuple):
     """Metadata extracted from a User ID packet and its certification/revocation."""
 
     user_id: str
@@ -133,10 +132,11 @@ class UserIDInfo:
     email: str
     is_primary: bool
     selfsig_bytes: bytes | None
+    certification_sigs_bytes: tuple[bytes, ...] = ()
+    revocation_sigs_bytes: tuple[bytes, ...] = ()
 
 
-@dataclass(frozen=True)
-class SigInfo:
+class SigInfo(NamedTuple):
     """Metadata extracted from a detached or inline OpenPGP signature packet."""
 
     sig_type: SignatureType
@@ -148,10 +148,10 @@ class SigInfo:
     signer_fingerprint: Fingerprint | None
     key_flags: set[KeyFlags]
     signers_user_id: str | None
+    raw_body: bytes = b""
 
 
-@dataclass(frozen=True)
-class MessageInfo:
+class MessageInfo(NamedTuple):
     """Metadata extracted from an OpenPGP message packet sequence."""
 
     is_encrypted: bool
@@ -165,10 +165,10 @@ class MessageInfo:
     signature_packets: tuple[bytes, ...]
     cleartext_text: str | None
     cleartext_hash: str | None
+    literal_format: str = "u"
 
 
-@dataclass(frozen=True)
-class ValidSigInfo:
+class ValidSigInfo(NamedTuple):
     """Details about one verified signature returned by Sequoia."""
 
     certificate_fingerprint: Fingerprint
@@ -183,6 +183,8 @@ def get_active_policy(override: PolicyConfig | None = None) -> sq.Policy | None:
         return None
     if cfg.mode == "legacy_algorithms":
         if _LEGACY_POLICY_CACHE is None:
+            import tempfile
+
             fd, path = tempfile.mkstemp(prefix="pgpy-sequoia-pol-", suffix=".toml")
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -558,10 +560,85 @@ def revoke_cert(
         raise PGPKeyError("Failed to create key revocation signature") from exc
 
 
+def _insert_sig_packets(
+    pkts: list[Any],
+    sig_pkts: list[Any],
+    target_uid: str | None = None,
+    target_subkey_fp: str | None = None,
+) -> list[Any]:
+    """Place merged signature packets in canonical OpenPGP key-section order."""
+    if not sig_pkts:
+        return pkts
+    first = sig_pkts[0]
+    stype = getattr(first, "signature_type", None)
+    if stype in (
+        sq_packet.SignatureType.PositiveCertification,
+        sq_packet.SignatureType.GenericCertification,
+        sq_packet.SignatureType.CasualCertification,
+        sq_packet.SignatureType.PersonaCertification,
+        sq_packet.SignatureType.CertificationRevocation,
+    ):
+        want_uid = target_uid or getattr(first, "signers_user_id", None)
+        out: list[Any] = []
+        inserted = False
+        first_uid_idx: int | None = None
+        for pkt in pkts:
+            out.append(pkt)
+            if pkt.tag == sq_packet.Tag.UserID:
+                if first_uid_idx is None:
+                    first_uid_idx = len(out) - 1
+                if not inserted and want_uid is not None and pkt.user_id == want_uid:
+                    out.extend(sig_pkts)
+                    inserted = True
+        if inserted:
+            return out
+        if first_uid_idx is not None:
+            return out[: first_uid_idx + 1] + sig_pkts + out[first_uid_idx + 1 :]
+    if (
+        stype
+        in (
+            sq_packet.SignatureType.SubkeyBinding,
+            sq_packet.SignatureType.SubkeyRevocation,
+        )
+        and target_subkey_fp is not None
+    ):
+        out = []
+        inserted = False
+        for pkt in pkts:
+            out.append(pkt)
+            if (
+                not inserted
+                and pkt.tag in (sq_packet.Tag.PublicSubkey, sq_packet.Tag.SecretSubkey)
+                and str(pkt.fingerprint).upper() == target_subkey_fp.upper()
+            ):
+                out.extend(sig_pkts)
+                inserted = True
+        if inserted:
+            return out
+    if stype in (
+        sq_packet.SignatureType.DirectKey,
+        sq_packet.SignatureType.KeyRevocation,
+    ):
+        sub_or_uid = next(
+            (
+                i
+                for i, p in enumerate(pkts)
+                if p.tag
+                in (sq_packet.Tag.UserID, sq_packet.Tag.PublicSubkey, sq_packet.Tag.SecretSubkey)
+            ),
+            len(pkts),
+        )
+        return pkts[:sub_or_uid] + sig_pkts + pkts[sub_or_uid:]
+    return pkts + sig_pkts
+
+
 def merge_signature_into_key(
     cert: sq.Cert,
     tsk: sq.Tsk | None,
     sig_bytes: bytes,
+    *,
+    target_uid: str | None = None,
+    target_subkey_fp: str | None = None,
 ) -> tuple[sq.Cert, sq.Tsk | None]:
     """Merge a revocation or certification signature packet into a key."""
     try:
@@ -570,20 +647,61 @@ def merge_signature_into_key(
         raise PGPInputError("Invalid signature bytes to merge") from exc
     policy = get_active_policy()
     if tsk is not None:
-        pkts = list(sq_packet.PacketPile.from_bytes(bytes(tsk))) + sig_pkts
+        pkts = _insert_sig_packets(
+            list(sq_packet.PacketPile.from_bytes(bytes(tsk))),
+            sig_pkts,
+            target_uid=target_uid,
+            target_subkey_fp=target_subkey_fp,
+        )
         new_tsk = (
             sq.Tsk.from_packets(pkts, policy=policy)
             if policy is not None
             else sq.Tsk.from_packets(pkts)
         )
         return extract_public_cert(new_tsk.extract_certificate()), new_tsk
-    pkts = list(sq_packet.PacketPile.from_bytes(bytes(cert))) + sig_pkts
+    pkts = _insert_sig_packets(
+        list(sq_packet.PacketPile.from_bytes(bytes(cert))),
+        sig_pkts,
+        target_uid=target_uid,
+        target_subkey_fp=target_subkey_fp,
+    )
     new_cert = (
         sq.Cert.from_packets(pkts, policy=policy)
         if policy is not None
         else sq.Cert.from_packets(pkts)
     )
     return new_cert, None
+
+
+def certify_user_id(
+    certifier_tsk: sq.Tsk,
+    target_cert: sq.Cert,
+    user_id_str: str,
+    *,
+    password: str | None = None,
+) -> bytes:
+    """Create a third-party certification signature over *user_id_str* on *target_cert*."""
+    try:
+        certifier = certifier_tsk.certifier(password=password)
+    except Exception as exc:
+        raise PGPDecryptionError("Cannot unlock certification key") from exc
+    try:
+        before_sigs = {
+            bytes(p)
+            for p in sq_packet.PacketPile.from_bytes(bytes(target_cert))
+            if p.tag == sq_packet.Tag.Signature
+        }
+        updated_cert = target_cert.add_user_id(user_id_str, certifier)
+        after_sigs = [
+            p
+            for p in sq_packet.PacketPile.from_bytes(bytes(updated_cert))
+            if p.tag == sq_packet.Tag.Signature and bytes(p) not in before_sigs
+        ]
+    except Exception as exc:
+        raise PGPKeyError("Failed to certify target User ID") from exc
+    if not after_sigs:
+        raise PGPKeyError("Engine did not emit a certification signature")
+    return sq.armor(bytes(after_sigs[-1]), sq.ArmorKind.Signature).encode("ascii")
 
 
 def is_tsk_protected(tsk: sq.Tsk) -> bool:
@@ -630,8 +748,10 @@ def inspect_primary_key(
 
 
 def inspect_userids(cert: sq.Cert) -> list[UserIDInfo]:
-    """Extract active (non-revoked) User ID metadata and self-signature bytes from *cert*."""
+    """Extract active (non-revoked) User ID metadata and signatures from *cert*."""
     active_uids = {str(u) for u in cert.user_ids}
+    cert_fp = Fingerprint(cert.fingerprint)
+    cert_kid = cert_fp.keyid
     pkts = list(sq_packet.PacketPile.from_bytes(bytes(cert)))
     uids: list[UserIDInfo] = []
     i = 0
@@ -639,21 +759,31 @@ def inspect_userids(cert: sq.Cert) -> list[UserIDInfo]:
         pkt = pkts[i]
         if pkt.tag == sq_packet.Tag.UserID:
             selfsig: bytes | None = None
+            cert_sigs: list[bytes] = []
+            rev_sigs: list[bytes] = []
             is_primary = bool(pkt.primary_userid)
             revoked = False
             j = i + 1
             while j < len(pkts) and pkts[j].tag == sq_packet.Tag.Signature:
                 sp = pkts[j]
+                armored = sq.armor(bytes(sp), sq.ArmorKind.Signature).encode("ascii")
                 if sp.signature_type == sq_packet.SignatureType.CertificationRevocation:
                     revoked = True
+                    rev_sigs.append(armored)
                 elif sp.signature_type in (
                     sq_packet.SignatureType.PositiveCertification,
                     sq_packet.SignatureType.GenericCertification,
                     sq_packet.SignatureType.CasualCertification,
                     sq_packet.SignatureType.PersonaCertification,
                 ):
-                    if selfsig is None:
-                        selfsig = sq.armor(bytes(sp), sq.ArmorKind.Signature).encode("ascii")
+                    cert_sigs.append(armored)
+                    issuer_fp = (
+                        Fingerprint(sp.issuer_fingerprint) if sp.issuer_fingerprint else None
+                    )
+                    issuer_kid = sp.issuer_key_id.upper() if sp.issuer_key_id else None
+                    is_self = (issuer_fp == cert_fp) or (issuer_kid == cert_kid)
+                    if is_self or selfsig is None:
+                        selfsig = armored
                     if sp.primary_userid:
                         is_primary = True
                 j += 1
@@ -667,6 +797,8 @@ def inspect_userids(cert: sq.Cert) -> list[UserIDInfo]:
                         email=pkt.user_id_email or "",
                         is_primary=is_primary,
                         selfsig_bytes=selfsig,
+                        certification_sigs_bytes=tuple(cert_sigs),
+                        revocation_sigs_bytes=tuple(rev_sigs),
                     )
                 )
             i = j
@@ -676,7 +808,7 @@ def inspect_userids(cert: sq.Cert) -> list[UserIDInfo]:
 
 
 def inspect_subkeys(cert: sq.Cert) -> list[SubkeyInfo]:
-    """Extract subkeys, their key flags, expiration, and revocations from *cert*."""
+    """Extract subkeys, their key flags, expiration, binding sig, and revocations from *cert*."""
     pkts = list(sq_packet.PacketPile.from_bytes(bytes(cert)))
     out: list[SubkeyInfo] = []
     i = 0
@@ -692,10 +824,12 @@ def inspect_subkeys(cert: sq.Cert) -> list[SubkeyInfo]:
                 expires_at = created + pkt.key_validity_period
             flags: set[KeyFlags] = set()
             rev_sigs: list[bytes] = []
+            binding_sig: bytes | None = None
             j = i + 1
             while j < len(pkts) and pkts[j].tag == sq_packet.Tag.Signature:
                 sp = pkts[j]
                 if sp.signature_type == sq_packet.SignatureType.SubkeyBinding:
+                    binding_sig = sq.armor(bytes(sp), sq.ArmorKind.Signature).encode("ascii")
                     flags = _map_key_flags(sp.key_flags)
                     if created is not None and sp.key_validity_period is not None:
                         expires_at = created + sp.key_validity_period
@@ -712,12 +846,41 @@ def inspect_subkeys(cert: sq.Cert) -> list[SubkeyInfo]:
                     is_revoked=bool(rev_sigs),
                     key_flags=flags,
                     revocation_sig_bytes=tuple(rev_sigs),
+                    binding_sig_bytes=binding_sig,
                 )
             )
             i = j
             continue
         i += 1
     return out
+
+
+def inspect_direct_key_signatures(cert: sq.Cert) -> tuple[tuple[bytes, ...], tuple[bytes, ...]]:
+    """Return ``(direct_self_sigs, all_primary_level_and_cert_sigs)`` as armored bytes."""
+    cert_fp = Fingerprint(cert.fingerprint)
+    cert_kid = cert_fp.keyid
+    pkts = list(sq_packet.PacketPile.from_bytes(bytes(cert)))
+    direct_self: list[bytes] = []
+    primary_sigs: list[bytes] = []
+    in_primary_header = True
+    for pkt in pkts:
+        if pkt.tag in (
+            sq_packet.Tag.UserID,
+            sq_packet.Tag.PublicSubkey,
+            sq_packet.Tag.SecretSubkey,
+        ):
+            in_primary_header = False
+        if pkt.tag != sq_packet.Tag.Signature:
+            continue
+        armored = sq.armor(bytes(pkt), sq.ArmorKind.Signature).encode("ascii")
+        issuer_fp = Fingerprint(pkt.issuer_fingerprint) if pkt.issuer_fingerprint else None
+        issuer_kid = pkt.issuer_key_id.upper() if pkt.issuer_key_id else None
+        is_self = (issuer_fp == cert_fp) or (issuer_kid == cert_kid)
+        if in_primary_header:
+            primary_sigs.append(armored)
+            if pkt.signature_type == sq_packet.SignatureType.DirectKey and is_self:
+                direct_self.append(armored)
+    return tuple(direct_self), tuple(primary_sigs)
 
 
 def inspect_key_revocations(cert: sq.Cert) -> list[bytes]:
@@ -755,6 +918,7 @@ def parse_signature(data: bytes) -> tuple[sq.Sig, SigInfo]:
             signer_fingerprint=fp,
             key_flags=flags,
             signers_user_id=sig.signers_user_id,
+            raw_body=pkts[0].body if pkts else b"",
         )
     except PGPInputError:
         raise
@@ -859,6 +1023,7 @@ def inspect_message_blob(data: bytes) -> MessageInfo:
             sig_blobs.append(sq.armor(bytes(sp), sq.ArmorKind.Signature).encode("ascii"))
 
         literal_data: bytes | None = None
+        literal_format = "u"
         filename = ""
         is_sensitive = False
         for p in pkts:
@@ -866,6 +1031,13 @@ def inspect_message_blob(data: bytes) -> MessageInfo:
                 literal_data = p.literal_data
                 filename = p.literal_filename or ""
                 is_sensitive = filename == "_CONSOLE"
+                lf = p.literal_format
+                if lf == sq_packet.DataFormat.Binary:
+                    literal_format = "b"
+                elif lf == sq_packet.DataFormat.Text:
+                    literal_format = "t"
+                else:
+                    literal_format = "u"
                 break
     except PGPInputError:
         raise
@@ -884,6 +1056,7 @@ def inspect_message_blob(data: bytes) -> MessageInfo:
         signature_packets=tuple(sig_blobs),
         cleartext_text=None,
         cleartext_hash=None,
+        literal_format=literal_format,
     )
 
 
@@ -1086,3 +1259,215 @@ def sig_bytes(sig: sq.Sig) -> bytes:
 def armor_message(data: bytes) -> str:
     """Wrap raw OpenPGP message packets in ASCII armor."""
     return str(sq.armor(data, sq.ArmorKind.Message))
+
+
+def _check_key_material_security(
+    alg: PubKeyAlgorithm, size: int | EllipticCurveOID
+) -> SecurityIssues:
+    issues = SecurityIssues.OK
+    if alg in MINIMUM_ASYMMETRIC_KEY_LENGTHS:
+        min_req = MINIMUM_ASYMMETRIC_KEY_LENGTHS[alg]
+        if isinstance(min_req, int):
+            if isinstance(size, int) and 0 < size < min_req:
+                issues |= SecurityIssues.AsymmetricKeyLengthIsTooShort
+        elif isinstance(size, EllipticCurveOID) and size not in min_req:
+            issues |= SecurityIssues.InsecureCurve
+    return issues
+
+
+def check_cert_self_verify(cert: sq.Cert) -> SecurityIssues:
+    """Validate certificate self-signatures, revocation, expiration, and policy."""
+    issues = SecurityIssues.OK
+    raw = bytes(cert)
+    try:
+        checked = sq.Cert.from_bytes(raw)
+    except Exception:
+        issues |= SecurityIssues.Invalid
+        checked = cert
+
+    if checked.is_revoked:
+        issues |= SecurityIssues.Revoked
+    exp = checked.expiration
+    if exp is not None:
+        from datetime import timezone
+
+        if datetime.now(timezone.utc) >= exp:
+            issues |= SecurityIssues.Expired
+
+    direct_self, _ = inspect_direct_key_signatures(checked)
+    uids = inspect_userids(checked)
+    if not direct_self and not any(u.selfsig_bytes is not None for u in uids):
+        issues |= SecurityIssues.NoSelfSignature
+    for u in uids:
+        if u.selfsig_bytes is not None:
+            _, sinfo = parse_signature(u.selfsig_bytes)
+            if sinfo.hash_algorithm in (HashAlgorithm.MD5, HashAlgorithm.SHA1):
+                issues |= (
+                    SecurityIssues.HashFunctionNotCollisionResistant
+                    | SecurityIssues.HashFunctionNotSecondPreimageResistant
+                )
+    return issues
+
+
+def check_cert_primitives(cert: sq.Cert) -> SecurityIssues:
+    """Validate primary key and subkey algorithm parameters against PGPy minimum bounds."""
+    alg, size, _ = inspect_primary_key(cert)
+    issues = _check_key_material_security(alg, size)
+    for sk in inspect_subkeys(cert):
+        issues |= _check_key_material_security(sk.key_algorithm, sk.key_size)
+    return issues
+
+
+def check_cert_soundness(cert: sq.Cert, *, self_verifying: bool = False) -> SecurityIssues:
+    """Evaluate certificate cryptographic soundness and management status."""
+    issues = check_cert_self_verify(cert)
+    if not self_verifying:
+        issues |= check_cert_primitives(cert)
+    return issues
+
+
+def sq_protect_tsk(tsk: sq.Tsk, passphrase: str) -> tuple[sq.Cert, sq.Tsk]:
+    """Explicit opt-in fallback invoking Sequoia's ``sq key password`` CLI."""
+    import shutil
+    import subprocess  # nosec B404 - optional opt-in invocation of sq CLI with list args only
+    import tempfile
+
+    sq_bin = shutil.which("sq")
+    if sq_bin is None:
+        raise not_implemented(
+            "PGPKey.protect(allow_sq_fallback=True)",
+            "Sequoia sq CLI was not found on PATH; native pysequoia key protection is "
+            "tracked upstream",
+        )
+    if not passphrase:
+        raise PGPInputError("Passphrase cannot be empty")
+
+    help_proc = subprocess.run(  # noqa: S603  # nosec B603
+        [sq_bin, "key", "password", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    help_text = help_proc.stdout + help_proc.stderr
+    file_flag = "--cert-file" if "--cert-file" in help_text else None
+    if file_flag is None or "--new-password-file" not in help_text:
+        raise not_implemented(
+            "PGPKey.protect(allow_sq_fallback=True)",
+            "installed sq CLI lacks non-interactive --cert-file/--new-password-file support",
+        )
+
+    with tempfile.TemporaryDirectory(prefix="pgpy-sq-prot-") as td:
+        in_path = os.path.join(td, "in.tsk")
+        out_path = os.path.join(td, "out.tsk")
+        pw_path = os.path.join(td, "pw.txt")
+        with open(in_path, "wb") as f_in:
+            f_in.write(bytes(tsk))
+        with open(pw_path, "wb") as f_pw:
+            f_pw.write(passphrase.encode("utf-8"))
+        try:
+            proc = subprocess.run(  # noqa: S603  # nosec B603
+                [
+                    sq_bin,
+                    "key",
+                    "password",
+                    "--batch",
+                    file_flag,
+                    in_path,
+                    "--new-password-file",
+                    pw_path,
+                    "--output",
+                    out_path,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0 or not os.path.isfile(out_path):
+                raise PGPKeyError("sq key password failed to protect secret key")
+            with open(out_path, "rb") as f_out:
+                out_bytes = f_out.read()
+        finally:
+            try:
+                os.unlink(pw_path)
+            except OSError:
+                pass
+    loaded = load_certificates(out_bytes)
+    cert, new_tsk = loaded[0]
+    if new_tsk is None:
+        raise PGPKeyError("Protected output contained no secret key packets")
+    return cert, new_tsk
+
+
+def sq_revoke_subkey(
+    cert: sq.Cert,
+    tsk: sq.Tsk,
+    subkey_fp: Fingerprint,
+    reason: RevocationReason = RevocationReason.NotSpecified,
+    comment: str = "",
+    *,
+    password: str | None = None,
+) -> bytes:
+    """Explicit opt-in fallback invoking Sequoia's ``sq key subkey revoke`` CLI."""
+    import shutil
+    import subprocess  # nosec B404 - optional opt-in invocation of sq CLI with list args only
+    import tempfile
+
+    sq_bin = shutil.which("sq")
+    if sq_bin is None:
+        raise not_implemented(
+            "PGPKey.revoke(subkey)",
+            "pysequoia 0.1.36 has no revoke_subkey API and sq CLI is not on PATH",
+        )
+    reason_map = {
+        RevocationReason.NotSpecified: "unspecified",
+        RevocationReason.Superseded: "superseded",
+        RevocationReason.Compromised: "compromised",
+        RevocationReason.Retired: "retired",
+    }
+    reason_arg = reason_map.get(reason, "unspecified")
+    with tempfile.TemporaryDirectory(prefix="pgpy-sq-subrev-") as td:
+        in_path = os.path.join(td, "sec.tsk")
+        out_path = os.path.join(td, "rev.pgp")
+        with open(in_path, "wb") as f_in:
+            f_in.write(bytes(tsk))
+        cmd = [
+            sq_bin,
+            "key",
+            "subkey",
+            "revoke",
+            "--batch",
+            "--cert-file",
+            in_path,
+            "--key",
+            str(subkey_fp),
+            "--reason",
+            reason_arg,
+            "--message",
+            comment or "Subkey revoked",
+            "--output",
+            out_path,
+        ]
+        if password is not None:
+            pw_path = os.path.join(td, "pw.txt")
+            with open(pw_path, "wb") as f_pw:
+                f_pw.write(password.encode("utf-8"))
+            cmd.extend(["--password-file", pw_path])
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)  # noqa: S603  # nosec B603
+        if proc.returncode != 0 or not os.path.isfile(out_path):
+            raise PGPKeyError("sq key subkey revoke failed")
+        with open(out_path, "rb") as f_out:
+            rev_data = f_out.read()
+    # Extract the SubkeyRevocation signature packet from sq output.
+    before_sigs = {
+        bytes(p)
+        for p in sq_packet.PacketPile.from_bytes(bytes(cert))
+        if p.tag == sq_packet.Tag.Signature
+    }
+    for pkt in sq_packet.PacketPile.from_bytes(rev_data):
+        if (
+            pkt.tag == sq_packet.Tag.Signature
+            and pkt.signature_type == sq_packet.SignatureType.SubkeyRevocation
+            and bytes(pkt) not in before_sigs
+        ):
+            return sq.armor(bytes(pkt), sq.ArmorKind.Signature).encode("ascii")
+    raise PGPKeyError("sq key subkey revoke output lacked a SubkeyRevocation packet")

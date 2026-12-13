@@ -47,6 +47,17 @@ def test_all_13_constants_present_and_rfc_accurate() -> None:
     assert pgpy.constants.TrustLevel.Ultimate == 6
     assert pgpy.constants.String2KeyType.Argon2 == 4
     assert pgpy.constants.SecurityIssues.Revoked == 8
+    assert pgpy.constants.SecurityIssues.OK == 0
+    assert hasattr(pgpy.constants, "FlagEnum")
+    assert pgpy.constants.FlagEnum is pgpy.types.FlagEnum
+    assert pgpy.constants.SAFE_CURVES == {
+        pgpy.constants.EllipticCurveOID.Ed25519,
+        pgpy.constants.EllipticCurveOID.Curve25519,
+    }
+    assert pgpy.constants.MINIMUM_ASYMMETRIC_KEY_LENGTHS[PubKeyAlgorithm.RSAEncryptOrSign] == 2048
+    assert pgpy.constants.X25519.name == "X25519"
+    with pytest.raises(WontImplementError):
+        pgpy.constants.X25519()
 
 
 def test_four_shim_modules_and_object_hierarchy() -> None:
@@ -74,16 +85,27 @@ def test_four_shim_modules_and_object_hierarchy() -> None:
     assert pgpy.types.SignatureVerification is type(k.pubkey.verify(msg, sig))
     assert isinstance(pgpy.types.SorteDeque([1, 2]), pgpy.types.SorteDeque)
 
+    # ParentRef, Field, Header, and Dispatchable construct cleanly; packet ops fail closed.
+    pr = pgpy.types.ParentRef("arg1", kw="val")
+    fld = pgpy.types.Field("f1")
+    hdr = pgpy.types.Header("h1")
+    disp = pgpy.types.Dispatchable("d1")
+    assert pr._args == ("arg1",)
+    assert fld._args == ("f1",)
     with pytest.raises(WontImplementError):
-        pgpy.types.Field()
+        pr.to_bytes()
     with pytest.raises(WontImplementError):
-        pgpy.types.Header()
+        fld.parse(b"")
     with pytest.raises(WontImplementError):
-        pgpy.types.Dispatchable()
+        bytes(hdr)
     with pytest.raises(WontImplementError):
-        pgpy.types.ParentRef()
-    with pytest.raises(WontImplementError):
-        pgpy.types.Armorable.ascii_unarmor(str(k.pubkey))
+        bytes(disp)
+
+    unarmored = pgpy.types.Armorable.ascii_unarmor(str(k.pubkey))
+    assert unarmored["magic"] in ("PUBLIC KEY BLOCK", "PRIVATE KEY BLOCK")
+    assert isinstance(unarmored["body"], bytearray)
+    assert len(unarmored["body"]) > 20
+    assert pgpy.types.Armorable.crc24(unarmored["body"]) >= 0
 
 
 def test_decorators_and_gated_packet_symenc_shims() -> None:
@@ -122,8 +144,50 @@ def test_decorators_and_gated_packet_symenc_shims() -> None:
         with pytest.raises(WontImplementError, match=r"pgpy\.packet"):
             cls()
 
-    with pytest.raises(WontImplementError, match=r"pgpy\.packet\.fields"):
-        _ = pgpy.packet.fields  # type: ignore[attr-defined]
+    for submod in (
+        "pgpy.packet.types",
+        "pgpy.packet.fields",
+        "pgpy.packet.packets",
+        "pgpy.packet.subpackets",
+        "pgpy.packet.subpackets.signature",
+        "pgpy.packet.subpackets.types",
+        "pgpy.packet.subpackets.userattribute",
+    ):
+        imported = importlib.import_module(submod)
+        assert imported.__name__ == submod
+
+    from pgpy.packet.packets import LiteralData
+    from pgpy.packet.subpackets import Signature as SubpacketSig
+    from pgpy.packet.types import Signature as PacketTypeSig
+
+    for stub_cls in (PacketTypeSig, LiteralData, SubpacketSig):
+        with pytest.raises(WontImplementError, match=r"pgpy\.packet"):
+            stub_cls()
+
+    from pgpy.packet.fields import DynamicField  # type: ignore[attr-defined]
+    from pgpy.packet.packets import DynamicPacket  # type: ignore[attr-defined]
+    from pgpy.packet.subpackets import DynamicSub  # type: ignore[attr-defined]
+    from pgpy.packet.subpackets.signature import DynamicSigSub  # type: ignore[attr-defined]
+    from pgpy.packet.subpackets.types import DynamicSubType  # type: ignore[attr-defined]
+    from pgpy.packet.subpackets.userattribute import DynamicUA  # type: ignore[attr-defined]
+
+    for dyn_cls in (
+        DynamicField,
+        DynamicPacket,
+        DynamicSub,
+        DynamicSigSub,
+        DynamicSubType,
+        DynamicUA,
+    ):
+        with pytest.raises(WontImplementError):
+            dyn_cls()
+
+    assert pgpy.types.Armorable.ascii_unarmor(b"\x80\x81")["magic"] is None
+    with pytest.raises(ValueError):
+        pgpy.types.Armorable.ascii_unarmor("not armored text")
+
+    with pytest.raises(WontImplementError, match=r"pgpy\.packet\.unknown_attr"):
+        _ = pgpy.packet.unknown_attr  # type: ignore[attr-defined]
 
     with pytest.raises(WontImplementError, match=r"pgpy\.symenc\._encrypt"):
         pgpy.symenc._encrypt(b"pt", b"k", 7)

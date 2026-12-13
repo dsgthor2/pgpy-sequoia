@@ -3,33 +3,42 @@
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import os
 import re
 from collections import OrderedDict
 from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Any
 
 from . import _engine
 from ._compat import (
     Fingerprint,
+    ReasonForRevocation,
+    RevocationKey,
+    SignaturePacketDetails,
     build_clearsigned_text,
+    build_literal_packet_bytes,
     coerce_blob,
+    compress_openpgp_packets,
     decode_message_payload,
+    encode_rfc4880_packet,
     format_userid_string,
+    parse_signature_packet_fields,
     parse_userid_string,
     safe_repr_omitting_secrets,
 )
 from .constants import (
     CompressionAlgorithm,
     EllipticCurveOID,
+    Features,
     HashAlgorithm,
     KeyFlags,
+    KeyServerPreferences,
     PubKeyAlgorithm,
     RevocationReason,
+    SecurityIssues,
     SignatureType,
+    SymmetricKeyAlgorithm,
 )
 from .errors import (
     PGPDecryptionError,
@@ -63,6 +72,7 @@ class PGPUID(PGPObject):
         is_primary: bool = False,
         selfsig: PGPSignature | None = None,
         parent: PGPKey | None = None,
+        certification_sigs: list[PGPSignature] | None = None,
     ) -> None:
         self._name = name
         self._comment = comment
@@ -70,6 +80,12 @@ class PGPUID(PGPObject):
         self._is_primary = is_primary
         self._selfsig = selfsig
         self._parent = parent
+        if certification_sigs is not None:
+            self._cert_sigs = list(certification_sigs)
+        elif selfsig is not None:
+            self._cert_sigs = [selfsig]
+        else:
+            self._cert_sigs = []
 
     @classmethod
     def new(cls, pn: str, comment: str = "", email: str = "") -> PGPUID:
@@ -83,8 +99,11 @@ class PGPUID(PGPObject):
 
     @classmethod
     def _from_info(cls, info: _engine.UserIDInfo, parent: PGPKey) -> PGPUID:
+        certs = [PGPSignature.from_blob(sb, parent=parent) for sb in info.certification_sigs_bytes]
         selfsig = (
-            PGPSignature.from_blob(info.selfsig_bytes) if info.selfsig_bytes is not None else None
+            PGPSignature.from_blob(info.selfsig_bytes, parent=parent)
+            if info.selfsig_bytes is not None
+            else None
         )
         return cls(
             name=info.name,
@@ -93,6 +112,7 @@ class PGPUID(PGPObject):
             is_primary=info.is_primary,
             selfsig=selfsig,
             parent=parent,
+            certification_sigs=certs,
         )
 
     @property
@@ -135,9 +155,73 @@ class PGPUID(PGPObject):
     def parent(self) -> PGPKey | None:
         return self._parent
 
-    def attested_to(self, certifications: Any) -> Any:
-        del certifications
-        raise not_implemented("PGPUID.attested_to")
+    @property
+    def signers(self) -> set[str]:
+        """Return signer key IDs of all certifications on this User ID."""
+        return {s.signer for s in self._cert_sigs if s.signer}
+
+    @property
+    def third_party_certifications(self) -> Iterator[PGPSignature]:
+        """Yield non-self certification signatures attached to this User ID."""
+        if self._parent is None:
+            return
+        own_fp = self._parent.fingerprint
+        own_kid = own_fp.keyid
+        for sig in self._cert_sigs:
+            if (sig.signer_fingerprint is not None and sig.signer_fingerprint != own_fp) or (
+                sig.signer is not None and sig.signer != own_kid
+            ):
+                yield sig
+
+    def attested_to(self, certifications: Any) -> Iterator[PGPSignature]:
+        """Yield third-party certifications attested by the key's Attestation signatures."""
+        if self._parent is None:
+            return
+        attest_digests: set[bytes] = set()
+        for sig in self._cert_sigs:
+            if sig.type == SignatureType.Attestation:
+                attest_digests.update(sig.attested_certifications)
+        if not attest_digests:
+            return
+        import hashlib
+
+        for sig in certifications:
+            digest = hashlib.sha256(bytes(sig)).digest()
+            if digest in attest_digests:
+                yield sig
+
+    @property
+    def attested_third_party_certifications(self) -> Iterator[PGPSignature]:
+        """Yield third-party certifications attested by the key owner."""
+        return self.attested_to(self.third_party_certifications)
+
+    def __ior__(self, other: PGPSignature) -> PGPUID:
+        if not isinstance(other, PGPSignature):
+            raise PGPInputTypeError(f"Expected PGPSignature, got {type(other).__name__}")
+        self._cert_sigs.append(other)
+        if self._parent is not None and self._parent._cert is not None:
+            self._parent._cert, self._parent._tsk = _engine.merge_signature_into_key(
+                self._parent._cert,
+                self._parent._tsk,
+                bytes(other),
+                target_uid=str(self),
+            )
+        return self
+
+    def __or__(self, other: PGPSignature) -> PGPUID:
+        if not isinstance(other, PGPSignature):
+            raise PGPInputTypeError(f"Expected PGPSignature, got {type(other).__name__}")
+        clone = PGPUID(
+            name=self._name,
+            comment=self._comment,
+            email=self._email,
+            is_primary=self._is_primary,
+            selfsig=self._selfsig,
+            parent=self._parent,
+            certification_sigs=self._cert_sigs,
+        )
+        clone._cert_sigs.append(other)
+        return clone
 
     def __str__(self) -> str:
         return format_userid_string(self._name, self._comment, self._email)
@@ -167,25 +251,34 @@ class PGPSignature(Armorable):
         inline_blob: bytes | None = None,
         clear_blob: bytes | None = None,
         subject_digest: bytes | None = None,
+        parent: Any = None,
     ) -> None:
         self._sig = sq_sig
         self._info = info
         self._inline_blob = inline_blob
         self._clear_blob = clear_blob
         self._subject_digest = subject_digest
+        self._parent = parent
+        self._parsed_details: SignaturePacketDetails | None = None
+
+    def _details(self) -> SignaturePacketDetails:
+        if self._parsed_details is None:
+            self._parsed_details = parse_signature_packet_fields(self._info.raw_body)
+        return self._parsed_details
 
     @classmethod
-    def from_blob(cls, blob: str | bytes | bytearray) -> PGPSignature:
+    def from_blob(cls, blob: str | bytes | bytearray, *, parent: Any = None) -> PGPSignature:
         """Parse an ASCII-armored or binary OpenPGP signature."""
         data = coerce_blob(blob)
         sq_sig, info = _engine.parse_signature(data)
-        return cls(sq_sig, info)
+        return cls(sq_sig, info, parent=parent)
 
     @classmethod
     def from_file(cls, filename: str | os.PathLike[str]) -> PGPSignature:
         """Load an OpenPGP signature from *filename*."""
         try:
-            data = Path(filename).read_bytes()
+            with open(os.fspath(filename), "rb") as fh:
+                data = fh.read()
         except OSError as exc:
             raise PGPInputError("Failed to read signature file") from exc
         return cls.from_blob(data)
@@ -194,6 +287,10 @@ class PGPSignature(Armorable):
     def new(cls, *args: Any, **kwargs: Any) -> PGPSignature:
         del args, kwargs
         raise not_implemented("PGPSignature.new", "use PGPKey.sign() to create signatures")
+
+    @property
+    def parent(self) -> Any:
+        return self._parent
 
     @property
     def type(self) -> SignatureType:
@@ -237,6 +334,107 @@ class PGPSignature(Armorable):
     def signers_user_id(self) -> str | None:
         return self._info.signers_user_id
 
+    @property
+    def cipherprefs(self) -> list[SymmetricKeyAlgorithm]:
+        return list(self._details().cipherprefs)
+
+    @property
+    def hashprefs(self) -> list[HashAlgorithm]:
+        return list(self._details().hashprefs)
+
+    @property
+    def compprefs(self) -> list[CompressionAlgorithm]:
+        return list(self._details().compprefs)
+
+    @property
+    def features(self) -> set[Features]:
+        return set(self._details().features)
+
+    @property
+    def notation(self) -> dict[str, str | bytes]:
+        return dict(self._details().notation)
+
+    @property
+    def intended_recipients(self) -> list[Fingerprint]:
+        return list(self._details().intended_recipients)
+
+    @property
+    def key_expiration(self) -> timedelta | None:
+        return self._details().key_expiration
+
+    @property
+    def keyserver(self) -> str:
+        return self._details().keyserver
+
+    @property
+    def keyserverprefs(self) -> list[KeyServerPreferences]:
+        return list(self._details().keyserverprefs)
+
+    @property
+    def policy_uri(self) -> str:
+        return self._details().policy_uri
+
+    @property
+    def revocable(self) -> bool:
+        return self._details().revocable
+
+    @property
+    def revocation_key(self) -> RevocationKey | None:
+        return self._details().revocation_key
+
+    @property
+    def revocation_reason(self) -> ReasonForRevocation | None:
+        return self._details().revocation_reason
+
+    @property
+    def exportable(self) -> bool:
+        return self._details().exportable
+
+    @property
+    def embedded(self) -> bool:
+        return self._details().embedded_sig_bytes is not None or self._parent is not None
+
+    @property
+    def target_signature(self) -> PGPSignature:
+        emb = self._details().embedded_sig_bytes
+        if emb is not None:
+            return PGPSignature.from_blob(emb, parent=self)
+        raise not_implemented(
+            "PGPSignature.target_signature",
+            "no embedded target signature present; cross-signature inspection uses Sequoia",
+        )
+
+    @property
+    def attested_certifications(self) -> set[bytes]:
+        if self.type != SignatureType.Attestation:
+            return set()
+        raw = self._details().attested_certs_raw
+        if not raw:
+            return set()
+        digest_sizes = {
+            HashAlgorithm.MD5: 16,
+            HashAlgorithm.SHA1: 20,
+            HashAlgorithm.RIPEMD160: 20,
+            HashAlgorithm.SHA224: 28,
+            HashAlgorithm.SHA256: 32,
+            HashAlgorithm.SHA3_256: 32,
+            HashAlgorithm.SHA384: 48,
+            HashAlgorithm.SHA512: 64,
+            HashAlgorithm.SHA3_512: 64,
+        }
+        hlen = digest_sizes.get(self.hash_algorithm, 32)
+        return {raw[i : i + hlen] for i in range(0, len(raw) - (len(raw) % hlen), hlen)}
+
+    @property
+    def hash2(self) -> bytearray:
+        return bytearray(self._details().hash2)
+
+    def make_onepass(self) -> Any:
+        raise not_implemented(
+            "PGPSignature.make_onepass",
+            "low-level OnePassSignature packet construction is handled internally by Sequoia PGP",
+        )
+
     def attests_to(self, othersig: Any) -> Any:
         del othersig
         raise not_implemented("PGPSignature.attests_to")
@@ -269,20 +467,6 @@ class PGPSignature(Armorable):
         )
 
 
-def _rfc4880_packet(tag: int, body: bytes) -> bytes:
-    """Frame *body* in an OpenPGP new-format packet header (RFC 4880 Section 4.2)."""
-    hdr = 0xC0 | tag
-    length = len(body)
-    if length < 192:
-        len_bytes = bytes([length])
-    elif length < 8384:
-        adj = length - 192
-        len_bytes = bytes([(adj >> 8) + 192, adj & 0xFF])
-    else:
-        len_bytes = b"\xff" + length.to_bytes(4, "big")
-    return bytes([hdr]) + len_bytes + body
-
-
 def _build_inline_signed_bytes(payload: bytes, sig: PGPSignature) -> bytes:
     """Assemble RFC 4880 OnePassSig + Literal + Signature bytes from a detached sig."""
     keyid_hex = sig.signer or ("0" * 16)
@@ -292,9 +476,8 @@ def _build_inline_signed_bytes(payload: bytes, sig: PGPSignature) -> bytes:
         + keyid_bytes
         + b"\x01"
     )
-    ops_pkt = _rfc4880_packet(4, ops_body)
-    lit_body = b"b\x00\x00\x00\x00\x00" + payload
-    lit_pkt = _rfc4880_packet(11, lit_body)
+    ops_pkt = encode_rfc4880_packet(4, ops_body)
+    lit_pkt = build_literal_packet_bytes(payload, literal_format="b")
     sig_pkt = bytes(sig)
     return ops_pkt + lit_pkt + sig_pkt
 
@@ -313,6 +496,8 @@ class PGPMessage(Armorable):
         raw_blob: bytes | None = None,
         info: _engine.MessageInfo | None = None,
         attached_sigs: list[PGPSignature] | None = None,
+        compression: CompressionAlgorithm = CompressionAlgorithm.Uncompressed,
+        literal_format: str = "u",
     ) -> None:
         self._payload = payload
         self._prefer_text = prefer_text
@@ -322,6 +507,8 @@ class PGPMessage(Armorable):
         self._raw_blob = raw_blob
         self._info = info
         self._attached_sigs: list[PGPSignature] = list(attached_sigs or [])
+        self._compression = compression
+        self._literal_format = literal_format
 
     @classmethod
     def new(
@@ -336,37 +523,65 @@ class PGPMessage(Armorable):
         format: str | None = None,
     ) -> PGPMessage:
         """Create a new OpenPGP message from text, bytes, or a file path."""
-        del compression, format  # Sequoia handles literal/compression encoding on emit.
+        if not isinstance(compression, CompressionAlgorithm):
+            if isinstance(compression, int):
+                try:
+                    comp_alg = CompressionAlgorithm(compression)
+                except ValueError as exc:
+                    raise PGPInputError(f"Invalid compression algorithm: {compression}") from exc
+            else:
+                raise PGPInputTypeError(
+                    f"Expected CompressionAlgorithm, got {type(compression).__name__}"
+                )
+        else:
+            comp_alg = compression
+
+        if format is not None and format not in ("b", "t", "u"):
+            raise PGPInputError(f"Unsupported literal format {format!r}; expected 'b', 't', or 'u'")
+
+        if cleartext and sensitive:
+            raise PGPInputError("Cleartext messages cannot be marked sensitive")
+        effective_comp = CompressionAlgorithm.Uncompressed if cleartext else comp_alg
+        if effective_comp == CompressionAlgorithm.BZ2:
+            raise not_implemented(
+                "PGPMessage.new(compression=BZ2)",
+                "pysequoia prebuilt wheels disable bzip2 compression; "
+                "use ZIP, ZLIB, or Uncompressed",
+            )
+
         if file:
             if not isinstance(message, (str, os.PathLike)):
                 raise PGPInputTypeError("file=True requires a path string or PathLike")
             try:
-                path_obj = Path(message)
-                data = path_obj.read_bytes()
-                fname = path_obj.name
+                fspath = os.fspath(message)
+                with open(fspath, "rb") as fh:
+                    data = fh.read()
+                fname = os.path.basename(fspath)
             except OSError as exc:
                 raise PGPInputError("Failed to read message file") from exc
+            lit_fmt = format or "u"
             return cls(
                 payload=data,
-                prefer_text=True,
+                prefer_text=(format != "b"),
                 cleartext=cleartext,
                 sensitive=sensitive,
                 filename="_CONSOLE" if sensitive else fname,
+                compression=effective_comp,
+                literal_format=lit_fmt,
             )
 
         if isinstance(message, str):
             data = message.encode(encoding)
-            prefer_text = True
+            lit_fmt = format or "u"
+            prefer_text = format != "b"
         elif isinstance(message, (bytes, bytearray)):
             data = bytes(message)
-            prefer_text = True
+            lit_fmt = format or "u"
+            prefer_text = format != "b"
         else:
             raise PGPInputTypeError(
                 f"Expected str or bytes for message, got {type(message).__name__}"
             )
-
-        if cleartext and sensitive:
-            raise PGPInputError("Cleartext messages cannot be marked sensitive")
 
         return cls(
             payload=data,
@@ -374,6 +589,8 @@ class PGPMessage(Armorable):
             cleartext=cleartext,
             sensitive=sensitive,
             filename="_CONSOLE" if sensitive else "",
+            compression=effective_comp,
+            literal_format=lit_fmt,
         )
 
     @classmethod
@@ -384,22 +601,32 @@ class PGPMessage(Armorable):
         sigs = [PGPSignature.from_blob(sb) for sb in info.signature_packets]
         is_clear = info.cleartext_text is not None
         payload = info.literal_data
+        prefer_text = not (
+            info.literal_format == "b" and not info.is_signed and not info.is_encrypted
+        )
         return cls(
             payload=payload,
-            prefer_text=True,
+            prefer_text=prefer_text,
             cleartext=is_clear,
             sensitive=info.is_sensitive,
             filename=info.filename,
             raw_blob=data,
             info=info,
             attached_sigs=sigs,
+            compression=(
+                CompressionAlgorithm.ZIP
+                if info.is_compressed
+                else CompressionAlgorithm.Uncompressed
+            ),
+            literal_format=info.literal_format,
         )
 
     @classmethod
     def from_file(cls, filename: str | os.PathLike[str]) -> PGPMessage:
         """Load an OpenPGP message from *filename*."""
         try:
-            data = Path(filename).read_bytes()
+            with open(os.fspath(filename), "rb") as fh:
+                data = fh.read()
         except OSError as exc:
             raise PGPInputError("Failed to read message file") from exc
         return cls.from_blob(data)
@@ -451,7 +678,9 @@ class PGPMessage(Armorable):
 
     @property
     def is_compressed(self) -> bool:
-        return bool(self._info.is_compressed) if self._info is not None else False
+        if self._info is not None and self._info.is_compressed:
+            return True
+        return self._compression != CompressionAlgorithm.Uncompressed and not self._cleartext
 
     @property
     def is_sensitive(self) -> bool:
@@ -486,12 +715,20 @@ class PGPMessage(Armorable):
 
     def encrypt(self, passphrase: str, sessionkey: Any = None, **prefs: Any) -> PGPMessage:
         """Symmetrically encrypt this message using *passphrase*."""
-        del sessionkey, prefs
+        del sessionkey
+        req_comp = prefs.get("compression")
+        if req_comp is not None and req_comp != CompressionAlgorithm.Uncompressed:
+            raise not_implemented(
+                "PGPMessage.encrypt(compression=...)",
+                "pysequoia uses fixed wire framing; set compression on PGPMessage.new() instead",
+            )
         if not isinstance(passphrase, str):
             raise PGPInputTypeError("Passphrase must be str")
         plaintext = self._raw_payload_bytes()
         enc_blob = _engine.encrypt_symmetric(plaintext, passphrase)
-        return PGPMessage.from_blob(enc_blob)
+        enc_msg = PGPMessage.from_blob(enc_blob)
+        enc_msg._prefer_text = self._prefer_text
+        return enc_msg
 
     def decrypt(self, passphrase: str) -> PGPMessage:
         """Symmetrically decrypt this message using *passphrase*."""
@@ -500,11 +737,13 @@ class PGPMessage(Armorable):
         if self._raw_blob is None or not self.is_encrypted:
             raise PGPDecryptionError("Message is not encrypted")
         plaintext = _engine.decrypt_symmetric(self._raw_blob, passphrase)
-        return PGPMessage(payload=plaintext, prefer_text=True)
+        return PGPMessage(payload=plaintext, prefer_text=self._prefer_text)
 
     def __ior__(self, sig: PGPSignature) -> PGPMessage:
         if not isinstance(sig, PGPSignature):
             raise PGPInputTypeError(f"Expected PGPSignature, got {type(sig).__name__}")
+        import hashlib
+
         self._attached_sigs.append(sig)
         payload = self._raw_payload_bytes()
         digest = hashlib.sha256(payload).digest()
@@ -540,6 +779,8 @@ class PGPMessage(Armorable):
             raw_blob=self._raw_blob,
             info=self._info,
             attached_sigs=self._attached_sigs,
+            compression=self._compression,
+            literal_format=self._literal_format,
         )
         clone |= sig
         return clone
@@ -550,9 +791,10 @@ class PGPMessage(Armorable):
         if self._payload is not None:
             if self._cleartext:
                 return self._payload
-            # Frame literal packet and armor via engine
-            lit = _rfc4880_packet(11, b"b\x00\x00\x00\x00\x00" + self._payload)
-            return lit
+            lit = build_literal_packet_bytes(
+                self._payload, filename=self._filename, literal_format=self._literal_format
+            )
+            return compress_openpgp_packets(lit, self._compression)
         return b""
 
     def __str__(self) -> str:
@@ -561,8 +803,7 @@ class PGPMessage(Armorable):
         if self._payload is not None:
             if self._cleartext:
                 return self._payload.decode("utf-8", errors="replace")
-            lit = _rfc4880_packet(11, b"b\x00\x00\x00\x00\x00" + self._payload)
-            return _engine.armor_message(lit)
+            return _engine.armor_message(self.__bytes__())
         return ""
 
     def __repr__(self) -> str:
@@ -618,7 +859,8 @@ class PGPKey(Armorable):
     ) -> tuple[PGPKey, OrderedDict[tuple[str, bool], PGPKey]]:
         """Load an OpenPGP key from *filename*."""
         try:
-            data = Path(filename).read_bytes()
+            with open(os.fspath(filename), "rb") as fh:
+                data = fh.read()
         except OSError as exc:
             raise PGPInputError("Failed to read key file") from exc
         return cls.from_blob(data)
@@ -817,10 +1059,65 @@ class PGPKey(Armorable):
     @property
     def revocation_signatures(self) -> list[PGPSignature]:
         if self._subkey_info is not None:
-            return [PGPSignature.from_blob(b) for b in self._subkey_info.revocation_sig_bytes]
+            return [
+                PGPSignature.from_blob(b, parent=self)
+                for b in self._subkey_info.revocation_sig_bytes
+            ]
         return [
-            PGPSignature.from_blob(b) for b in _engine.inspect_key_revocations(self._require_cert())
+            PGPSignature.from_blob(b, parent=self)
+            for b in _engine.inspect_key_revocations(self._require_cert())
         ]
+
+    @property
+    def self_signatures(self) -> Iterator[PGPSignature]:
+        """Yield valid self-signatures directly on this primary key or subkey."""
+        if self._subkey_info is not None:
+            if self._subkey_info.binding_sig_bytes is not None:
+                yield PGPSignature.from_blob(self._subkey_info.binding_sig_bytes, parent=self)
+            return
+        direct_self, _ = _engine.inspect_direct_key_signatures(self._require_cert())
+        for sig_b in direct_self:
+            sig = PGPSignature.from_blob(sig_b, parent=self)
+            if not sig.is_expired:
+                yield sig
+
+    @property
+    def userattributes(self) -> list[PGPUID]:
+        """Return image/attribute User Attribute entries (none emitted by Sequoia)."""
+        return []
+
+    @property
+    def revocation_keys(self) -> Iterator[RevocationKey]:
+        """Yield designated revoker entries from key signatures."""
+        _, primary_sigs = _engine.inspect_direct_key_signatures(self._require_cert())
+        for sig_b in primary_sigs:
+            sig = PGPSignature.from_blob(sig_b, parent=self)
+            if sig.revocation_key is not None:
+                yield sig.revocation_key
+        for uid in self.userids:
+            if uid.selfsig is not None and uid.selfsig.revocation_key is not None:
+                yield uid.selfsig.revocation_key
+
+    @property
+    def signers(self) -> set[str]:
+        """Return signer key IDs of signatures directly attached to this key."""
+        out: set[str] = set()
+        if self._subkey_info is not None:
+            if self._subkey_info.binding_sig_bytes is not None:
+                bsig = PGPSignature.from_blob(self._subkey_info.binding_sig_bytes, parent=self)
+                if bsig.signer:
+                    out.add(bsig.signer)
+            for rb in self._subkey_info.revocation_sig_bytes:
+                rsig = PGPSignature.from_blob(rb, parent=self)
+                if rsig.signer:
+                    out.add(rsig.signer)
+            return out
+        _, primary_sigs = _engine.inspect_direct_key_signatures(self._require_cert())
+        for sig_b in primary_sigs:
+            sig = PGPSignature.from_blob(sig_b, parent=self)
+            if sig.signer:
+                out.add(sig.signer)
+        return out
 
     @property
     def key_algorithm(self) -> PubKeyAlgorithm:
@@ -866,23 +1163,46 @@ class PGPKey(Armorable):
         finally:
             self._unlocked_pw = prev
 
-    def protect(self, passphrase: str, enc_alg: Any = None, hash_alg: Any = None) -> None:
-        """Raise WontImplementError because pysequoia 0.1.36 cannot encrypt secret keys."""
-        del passphrase, enc_alg, hash_alg
-        raise not_implemented(
-            "PGPKey.protect",
-            "pysequoia 0.1.36 supports reading and unlocking protected keys but cannot "
-            "password-protect keys",
-        )
+    def protect(
+        self,
+        passphrase: str,
+        enc_alg: Any = None,
+        hash_alg: Any = None,
+        *,
+        allow_sq_fallback: bool = False,
+    ) -> None:
+        """Protect secret key material with *passphrase* via explicit ``sq`` CLI opt-in.
+
+        By default this raises ``WontImplementError`` because ``pysequoia`` 0.1.36 has no
+        secret-key protection serializer (tracked upstream). Pass
+        ``allow_sq_fallback=True`` or set ``PGPY_SEQUOIA_SQ_FALLBACK=1`` to invoke the
+        Sequoia ``sq`` CLI when installed.
+        """
+        del enc_alg, hash_alg
+        self._require_tsk()
+        if not isinstance(passphrase, str):
+            raise PGPInputTypeError("Passphrase must be str")
+        use_sq = allow_sq_fallback or os.environ.get("PGPY_SEQUOIA_SQ_FALLBACK") == "1"
+        if not use_sq:
+            raise not_implemented(
+                "PGPKey.protect",
+                "pysequoia 0.1.36 supports reading and unlocking protected keys but cannot "
+                "password-protect keys natively; pass allow_sq_fallback=True to use sq CLI",
+            )
+        new_cert, new_tsk = _engine.sq_protect_tsk(self._require_tsk(), passphrase)
+        self._cert = new_cert
+        self._tsk = new_tsk
 
     def revoke(
         self,
         target: PGPKey | PGPUID,
         reason: RevocationReason = RevocationReason.NotSpecified,
         comment: str = "",
+        *,
+        allow_sq_fallback: bool = False,
         **prefs: Any,
     ) -> PGPSignature:
-        """Create a revocation signature for this key or one of its User IDs."""
+        """Create a revocation signature for this key, User ID, or subkey."""
         del prefs
         tsk = self._require_tsk()
         pw = self._effective_pw()
@@ -894,24 +1214,60 @@ class PGPKey(Armorable):
         ):
             sig_bytes = _engine.revoke_cert(cert, tsk, reason=reason, comment=comment, password=pw)
             return PGPSignature.from_blob(sig_bytes)
+        if isinstance(target, PGPKey) and target.fingerprint.keyid in self.subkeys:
+            use_sq = allow_sq_fallback or os.environ.get("PGPY_SEQUOIA_SQ_FALLBACK") == "1"
+            if not use_sq:
+                raise not_implemented(
+                    "PGPKey.revoke(subkey)",
+                    "pysequoia 0.1.36 has no native revoke_subkey API; pass "
+                    "allow_sq_fallback=True or set PGPY_SEQUOIA_SQ_FALLBACK=1 to use sq CLI",
+                )
+            rev_bytes = _engine.sq_revoke_subkey(
+                cert,
+                tsk,
+                target.fingerprint,
+                reason=reason,
+                comment=comment,
+                password=pw,
+            )
+            return PGPSignature.from_blob(rev_bytes)
         if isinstance(target, PGPUID):
             target_uid = next((u for u in cert.user_ids if str(u) == str(target)), None)
             if target_uid is None:
                 raise PGPKeyError("Target User ID not found on key")
             rev_sig = cert.revoke_user_id(target_uid, tsk.certifier(password=pw))
             return PGPSignature.from_blob(bytes(str(rev_sig), "ascii"))
-        raise not_implemented("PGPKey.revoke", "only self-key and User ID revocation are supported")
+        raise not_implemented(
+            "PGPKey.revoke",
+            "only primary key, subkey (allow_sq_fallback=True), and User ID revocation work",
+        )
 
     def __ior__(self, other: PGPSignature) -> PGPKey:
         if not isinstance(other, PGPSignature):
             raise PGPInputTypeError(f"Expected PGPSignature, got {type(other).__name__}")
         cert = self._require_cert()
-        self._cert, self._tsk = _engine.merge_signature_into_key(cert, self._tsk, bytes(other))
+        sub_fp = str(self.fingerprint) if self._subkey_info is not None else None
+        new_cert, new_tsk = _engine.merge_signature_into_key(
+            cert,
+            self._tsk,
+            bytes(other),
+            target_subkey_fp=sub_fp,
+        )
+        if self._parent is not None:
+            self._parent._cert = new_cert
+            self._parent._tsk = new_tsk
+        self._cert = new_cert
+        self._tsk = new_tsk
         return self
 
     def sign(self, subject: PGPMessage | str | bytes, **prefs: Any) -> PGPSignature:
         """Sign *subject* and return a detached ``PGPSignature``."""
-        del prefs
+        req_comp = prefs.get("compression")
+        if req_comp is not None and req_comp != CompressionAlgorithm.Uncompressed:
+            raise not_implemented(
+                "PGPKey.sign(compression=...)",
+                "pysequoia uses fixed wire framing; set compression on PGPMessage.new() instead",
+            )
         tsk = self._require_tsk()
         pw = self._effective_pw()
         if self.is_protected and pw is None:
@@ -930,6 +1286,8 @@ class PGPKey(Armorable):
             raise PGPInputTypeError(
                 f"Expected PGPMessage, str, or bytes to sign, got {type(subject).__name__}"
             )
+
+        import hashlib
 
         sig_bytes, companion_blob = _engine.sign_data(tsk, data, password=pw, cleartext=is_clear)
         sq_sig, info = _engine.parse_signature(sig_bytes)
@@ -950,22 +1308,47 @@ class PGPKey(Armorable):
                 and not root.is_revoked
                 and not root.is_expired
             ):
-                vr.add_sigsubj(uid.selfsig, root, subject=uid, good=True)
+                vr.add_sigsubj(uid.selfsig, root, subject=uid, issues=SecurityIssues.OK, good=True)
             else:
-                vr.add_sigsubj(subject.selfsig, root, subject=subject, good=False)
+                issues = SecurityIssues.OK
+                if root.is_revoked:
+                    issues |= SecurityIssues.Revoked
+                if root.is_expired:
+                    issues |= SecurityIssues.Expired
+                if uid is None or uid.selfsig is None:
+                    issues |= SecurityIssues.NoSelfSignature
+                vr.add_sigsubj(subject.selfsig, root, subject=subject, issues=issues, good=False)
             return vr
 
-        # Subkey binding verification: check that Sequoia accepted the subkey in cert.
+        # Subkey binding verification: require an actual binding signature and check status.
         info = next(
             (s for s in _engine.inspect_subkeys(cert) if s.fingerprint == subject.fingerprint),
             None,
         )
-        if info is not None and not info.is_revoked:
+        binding_sig = (
+            PGPSignature.from_blob(info.binding_sig_bytes, parent=subject)
+            if info is not None and info.binding_sig_bytes is not None
+            else None
+        )
+        if info is not None and binding_sig is not None and not info.is_revoked:
             now = datetime.now(timezone.utc)
             if (info.expires_at is None or info.expires_at > now) and not root.is_revoked:
-                vr.add_sigsubj(None, root, subject=subject, good=True)
+                vr.add_sigsubj(
+                    binding_sig, root, subject=subject, issues=SecurityIssues.OK, good=True
+                )
                 return vr
-        vr.add_sigsubj(None, root, subject=subject, good=False)
+        issues = SecurityIssues.OK
+        if info is None or binding_sig is None:
+            issues |= SecurityIssues.NoSelfSignature
+        if (info is not None and info.is_revoked) or root.is_revoked:
+            issues |= SecurityIssues.Revoked
+        if (
+            info is not None
+            and info.expires_at is not None
+            and info.expires_at <= datetime.now(timezone.utc)
+        ):
+            issues |= SecurityIssues.Expired
+        vr.add_sigsubj(binding_sig, root, subject=subject, issues=issues, good=False)
         return vr
 
     def verify(
@@ -1031,6 +1414,12 @@ class PGPKey(Armorable):
     ) -> PGPMessage:
         """Encrypt *message* to this key's public encryption component."""
         del sessionkey
+        req_comp = prefs.get("compression")
+        if req_comp is not None and req_comp != CompressionAlgorithm.Uncompressed:
+            raise not_implemented(
+                "PGPKey.encrypt(compression=...)",
+                "pysequoia uses fixed wire framing; set compression on PGPMessage.new() instead",
+            )
         cert = self._require_cert()
         signer_tsk = None
         signer_pw = None
@@ -1043,8 +1432,10 @@ class PGPKey(Armorable):
             if signer_key.is_protected and signer_pw is None:
                 raise PGPDecryptionError("Signing key is protected; unlock() first")
 
+        prefer_text = True
         if isinstance(message, PGPMessage):
             payload = message._raw_payload_bytes()
+            prefer_text = message._prefer_text
         elif isinstance(message, str):
             payload = message.encode("utf-8")
         elif isinstance(message, (bytes, bytearray)):
@@ -1058,7 +1449,9 @@ class PGPKey(Armorable):
             signer_tsk=signer_tsk,
             signer_password=signer_pw,
         )
-        return PGPMessage.from_blob(enc_blob)
+        enc_msg = PGPMessage.from_blob(enc_blob)
+        enc_msg._prefer_text = prefer_text
+        return enc_msg
 
     def decrypt(self, message: PGPMessage) -> PGPMessage:
         """Decrypt *message* using this secret key."""
@@ -1072,30 +1465,86 @@ class PGPKey(Armorable):
             raise PGPDecryptionError("Message is not encrypted")
 
         plain, _ = _engine.decrypt_with_key(tsk, message._raw_blob, password=pw)
-        return PGPMessage(payload=plain, prefer_text=True)
+        return PGPMessage(payload=plain, prefer_text=message._prefer_text)
 
-    def certify(self, subject: Any, **prefs: Any) -> Any:
-        del subject, prefs
-        raise not_implemented("PGPKey.certify")
+    def certify(
+        self,
+        subject: PGPKey | PGPUID,
+        level: SignatureType = SignatureType.Positive_Cert,
+        **prefs: Any,
+    ) -> PGPSignature:
+        """Create a third-party certification signature over *subject* (PGPKey or PGPUID)."""
+        del level
+        if prefs.get("trust") is not None or prefs.get("regex") is not None:
+            raise not_implemented(
+                "PGPKey.certify(trust=..., regex=...)",
+                "pysequoia Cert.add_user_id does not expose trust/regex subpacket builders",
+            )
+        tsk = self._require_tsk()
+        pw = self._effective_pw()
+        if self.is_protected and pw is None:
+            raise PGPDecryptionError("Key is passphrase-protected; call unlock() first")
+
+        if isinstance(subject, PGPUID):
+            if subject._parent is None:
+                raise PGPKeyError("Cannot certify a User ID that is not attached to a PGPKey")
+            target_cert = subject._parent._require_cert()
+            uid_str = str(subject)
+        elif isinstance(subject, PGPKey):
+            target_cert = subject._require_cert()
+            uids = subject.userids
+            if not uids:
+                raise PGPKeyError("Target PGPKey has no User IDs to certify")
+            uid_str = str(uids[0])
+        else:
+            raise PGPInputTypeError(
+                f"Expected PGPKey or PGPUID to certify, got {type(subject).__name__}"
+            )
+
+        sig_bytes = _engine.certify_user_id(tsk, target_cert, uid_str, password=pw)
+        return PGPSignature.from_blob(sig_bytes)
 
     def bind(self, key: Any, **prefs: Any) -> Any:
+        """Fail closed: pysequoia 0.1.36 cannot emit standalone subkey-binding signatures."""
         del key, prefs
-        raise not_implemented("PGPKey.bind")
+        raise not_implemented(
+            "PGPKey.bind",
+            "pysequoia 0.1.36 does not support binding external subkeys",
+        )
 
     def revoker(self, revoker: Any, **prefs: Any) -> Any:
+        """Fail closed: pysequoia 0.1.36 cannot add designated-revoker subpackets."""
         del revoker, prefs
-        raise not_implemented("PGPKey.revoker")
+        raise not_implemented(
+            "PGPKey.revoker",
+            "pysequoia 0.1.36 does not expose a designated-revoker subpacket builder",
+        )
 
-    def self_verify(self) -> Any:
-        raise not_implemented("PGPKey.self_verify")
+    def self_verify(self) -> SecurityIssues:
+        """Validate self-signatures, expiration, revocation, and policy status."""
+        if self._subkey_info is not None and self._parent is not None:
+            vr = self._parent._verify_self_component(self)
+            if vr:
+                return SecurityIssues.OK
+            return SecurityIssues(vr.bad_signatures[0].issues or SecurityIssues.Invalid)
+        return _engine.check_cert_self_verify(self._require_cert())
 
-    def check_soundness(self, self_verifying: bool = False) -> Any:
+    def check_management(self, self_verifying: bool = False) -> SecurityIssues:
+        """Check self-signatures, expiration, and revocation state via Sequoia."""
         del self_verifying
-        raise not_implemented("PGPKey.check_soundness")
+        return self.self_verify()
 
-    def is_considered_insecure(self, self_verifying: bool = False) -> Any:
-        del self_verifying
-        raise not_implemented("PGPKey.is_considered_insecure")
+    def check_primitives(self) -> SecurityIssues:
+        """Validate key/subkey algorithms and bit lengths against PGPy safe bounds."""
+        return _engine.check_cert_primitives(self._require_cert())
+
+    def check_soundness(self, self_verifying: bool = False) -> SecurityIssues:
+        """Check certificate self-signatures and primitive strength."""
+        return _engine.check_cert_soundness(self._require_cert(), self_verifying=self_verifying)
+
+    def is_considered_insecure(self, self_verifying: bool = False) -> SecurityIssues:
+        """Return ``SecurityIssues`` bitmask (``SecurityIssues.OK`` when sound)."""
+        return self.check_soundness(self_verifying=self_verifying)
 
     @property
     def self_verified(self) -> bool:
@@ -1179,7 +1628,7 @@ class PGPKeyring:
                 for k in mapping.values():
                     all_fps.extend(self._register_single(k))
             elif isinstance(item, (str, bytes, bytearray)):
-                if isinstance(item, str) and "\n" not in item and Path(item).is_file():
+                if isinstance(item, str) and "\n" not in item and os.path.isfile(item):
                     _, mapping = PGPKey.from_file(item)
                 else:
                     _, mapping = PGPKey.from_blob(item)

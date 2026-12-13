@@ -19,17 +19,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tier 2 compatibility surface: `PGPKeyring` (indexed by fingerprint, key ID,
   short ID, and User ID name/email/comment), `subkeys`, `parent`, `is_primary`,
   `get_uid`, `del_uid` (raising `PGPKeyLookupError`, a subclass of `PGPKeyError`
-  and `KeyError`), `revoke`, `revocation_signatures`, `PGPUID.image`, `PGPMessage`
-  packet inspection (`is_encrypted`, `is_signed`, `is_compressed`,
-  `is_sensitive`, `filename`, `signers`, `issuers`, `encrypters`), cleartext
+  and `KeyError`), `certify`, `self_verify`, `check_management`, `check_primitives`,
+  `check_soundness`, `is_considered_insecure`, `self_signatures`, `revocation_keys`,
+  `signers`, `revoke` (primary key, User ID, and opt-in subkey fallback),
+  `revocation_signatures`, `PGPUID.image`, `PGPUID.signers`,
+  `PGPUID.third_party_certifications`, `PGPUID.attested_third_party_certifications`,
+  `PGPMessage` packet inspection (`is_encrypted`, `is_signed`, `is_compressed`,
+  `is_sensitive`, `filename`, `signers`, `issuers`, `encrypters`), Tag 8 literal
+  compression (`ZIP`/`ZLIB`/`BZ2`), binary `format="b"` fidelity, cleartext
   signatures with dash escaping/unescaping, symmetric passphrase encryption
-  and decryption, and `PGPSignature` metadata attributes.
-- Legacy module & constant compatibility shims: full 21 `pgpy.constants` tables
-  (including `PacketTag`, `Features`, `TrustFlags`, `TrustLevel`, `SecurityIssues`),
-  `pgpy.types` (`PGPObject`, `Armorable`, `Fingerprint`, `SignatureVerification`),
+  and decryption, and `PGPSignature` RFC 4880/9580 subpacket metadata (`notation`,
+  `features`, `exportable`, `revocable`, `policy_uri`, `intended_recipients`,
+  `key_expiration`, `hashprefs`, `cipherprefs`, `compprefs`, `revocation_reason`,
+  `revocation_key`, `hash2`, `parent`).
+- Legacy module & constant compatibility shims: all 21 `pgpy.constants` tables
+  (including `PacketTag`, `Features`, `TrustFlags`, `TrustLevel`, `SecurityIssues.OK`,
+  `FlagEnum`, `SAFE_CURVES`, `MINIMUM_ASYMMETRIC_KEY_LENGTHS`, `X25519`),
+  `pgpy.types` (`PGPObject`, `Armorable` with pure-Python `ascii_unarmor` &
+  `crc24`, `ParentRef`, `Field`, `Fingerprint`, `SignatureVerification`),
   `pgpy.decorators` (`sdmethod`, `sdproperty`, `classproperty`, `KeyAction`),
-  plus gated `pgpy.packet` / `pgpy.symenc` shims and mixed-install detection in
-  `pgpy.__init__`.
+  plus gated `pgpy.packet` (including `types`, `fields`, `packets`, `subpackets`)
+  and `pgpy.symenc` shims with fast mixed-install detection in `pgpy.__init__`.
 - Strict-by-default Sequoia policy with explicit opt-in legacy algorithm policy
   helpers (`pgpy.set_policy`, `pgpy.reset_policy`, `pgpy.policy_context`) for
   SHA-1 and RSA-1024 legacy material (revocation and expiration remain enforced).
@@ -43,8 +53,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fail-closed security tests, engine contract tests, and Hypothesis fuzz tests.
 
 ### Known Limitations
-- `PGPKey.protect()` and `PGPKey.add_subkey()` raise `WontImplementError`
-  (`NotImplementedError`) because `pysequoia` 0.1.36 does not expose secret-key
-  encryption on save or attaching extra subkeys (keys initialized via
-  `add_uid()` already include Sequoia's default signing and encryption subkeys,
-  and reading/unlocking existing protected keys works).
+- `PGPKey.protect()` raises `WontImplementError` (`NotImplementedError`) by default
+  because `pysequoia` 0.1.36 does not expose native secret-key encryption on save
+  (tracked in [`wiktor-k/pysequoia#110`](https://github.com/wiktor-k/pysequoia/issues/110));
+  an explicit opt-in `sq` CLI fallback (`allow_sq_fallback=True` or
+  `PGPY_SEQUOIA_SQ_FALLBACK=1`) is available, and reading/unlocking existing
+  protected keys works natively.
+- `PGPKey.add_subkey()` raises `WontImplementError` because `pysequoia` 0.1.36
+  does not attach extra subkeys to an existing certificate (keys initialized via
+  `add_uid()` already include Sequoia's default signing and encryption subkeys).

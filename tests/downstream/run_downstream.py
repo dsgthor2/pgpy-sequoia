@@ -62,6 +62,10 @@ def run_target(name: str, wheel_path: Path, commit: str | None) -> int:
             check=True,
         )
         subprocess.run(
+            [uv, "pip", "uninstall", "--python", str(py), "PGPy", "pgpy13", "PGPym"],
+            check=False,
+        )
+        subprocess.run(
             [uv, "pip", "install", "--python", str(py), "--force-reinstall", str(wheel_path)],
             check=True,
         )

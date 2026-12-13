@@ -5,10 +5,14 @@ A maintained, **PGPy-compatible** OpenPGP library for Python 3.10–3.14 built o
 post-quantum OpenPGP keys (`MLDSA65_Ed25519`, `MLDSA87_Ed448`).
 
 > **Headline:** `pgpy-sequoia` **reads, unlocks, and uses** passphrase-protected
-> OpenPGP keys, signs/verifies, encrypts/decrypts (including symmetric passphrases
-> and cleartext signatures), and supports post-quantum OpenPGP keys. It **does not
-> create new password-protected keys** (`PGPKey.protect()` raises `NotImplementedError`)
-> because `pysequoia` 0.1.36 does not expose secret-key encryption on save.
+> OpenPGP keys, certifies keys/UIDs (`certify`), verifies subkeys and self-signatures,
+> signs/verifies, encrypts/decrypts (including symmetric passphrases and cleartext
+> signatures), and supports post-quantum OpenPGP keys. Creating password-protected keys
+> (`PGPKey.protect()`) raises `WontImplementError` (`NotImplementedError`) by default
+> because `pysequoia` 0.1.36 lacks native secret-key protection (tracked in
+> [`wiktor-k/pysequoia#110`](https://github.com/wiktor-k/pysequoia/issues/110)); an
+> explicit opt-in `sq` CLI fallback is available via `allow_sq_fallback=True` or
+> `PGPY_SEQUOIA_SQ_FALLBACK=1`.
 
 ## Why this exists
 
@@ -33,6 +37,12 @@ provides the `pgpy` import namespace:
 pip uninstall -y PGPy
 pip install pgpy-sequoia
 ```
+
+**Install footprint (~20 MB):** `pgpy-sequoia` bundles the compiled `pysequoia`
+Rust/Sequoia OpenPGP native extension (~20 MB). If minimal container size matters
+more than pure-Python API compatibility and `gpg` is already installed on the host,
+[`python-gnupg`](https://pypi.org/project/python-gnupg/) is a tiny pure-Python
+alternative.
 
 ## Quick Start
 

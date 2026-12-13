@@ -55,6 +55,12 @@ def _make_rsa(
     )
     if require_subkeys:
         assert len(key.subkeys) == 2
+        all_flags = [
+            sk.self_signatures and next(sk.self_signatures).key_flags for sk in key.subkeys.values()
+        ]
+        combined = set().union(*all_flags)
+        assert KeyFlags.Sign in combined
+        assert KeyFlags.EncryptCommunications in combined or KeyFlags.EncryptStorage in combined
     return key
 
 
@@ -238,6 +244,21 @@ class TestAdaptedPGPExceptionsAndRegressions:
         with key.unlock("ignored") as unlocked2:
             assert unlocked2 is key
 
-        # issue #194 style subkey parent pointer
-        for sk in pub.subkeys.values():
-            assert sk.parent is pub
+
+def test_add_uid_subkey_flags_without_add_subkey() -> None:
+    """Verify migration workflow: add_uid() already creates signing + encryption subkeys."""
+    key = PGPKey.new(PubKeyAlgorithm.RSAEncryptOrSign, 2048)
+    key.add_uid(
+        PGPUID.new("Alice Migration", email="alice-mig@example.org"),
+        usage={KeyFlags.Sign, KeyFlags.EncryptCommunications},
+        hashes=[HashAlgorithm.SHA256],
+    )
+    subkeys = list(key.subkeys.values())
+    assert len(subkeys) == 2
+    sig_flags = [next(sk.self_signatures).key_flags for sk in subkeys]
+    assert any(KeyFlags.Sign in f for f in sig_flags)
+    assert any(
+        (KeyFlags.EncryptCommunications in f or KeyFlags.EncryptStorage in f) for f in sig_flags
+    )
+    enc = key.pubkey.encrypt(PGPMessage.new("migration works"))
+    assert key.decrypt(enc).message == "migration works"

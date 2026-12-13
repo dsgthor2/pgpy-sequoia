@@ -144,6 +144,55 @@ def test_gnupg_cli_interop() -> None:
     assert bool(key.pubkey.verify(payload, PGPSignature.from_blob(gpg_sig)))
     assert key.decrypt(PGPMessage.from_blob(gpg_enc)).message == payload.decode("utf-8")
 
+    # Verify PGPKey.certify() third-party signature passes gpg --check-sigs
+    bob = PGPKey.new(PubKeyAlgorithm.RSAEncryptOrSign, 2048)
+    bob.add_uid(PGPUID.new("Bob Certified", email="bob-cert@example.org"))
+    bob_pub = bob.pubkey
+    bob_pub |= key.certify(bob.userids[0])
+    if wsl_exe is not None:
+        wsl_home2 = subprocess.check_output([wsl_exe, "mktemp", "-d"], text=True).strip()
+        try:
+            b_a = base64.b64encode(str(key.pubkey).encode()).decode()
+            b_b = base64.b64encode(str(bob_pub).encode()).decode()
+            imp = f"{wsl_home2}/a.asc {wsl_home2}/b.asc"
+            cmd2 = (
+                f"printf %s {b_a} | base64 -d > {wsl_home2}/a.asc && "
+                f"printf %s {b_b} | base64 -d > {wsl_home2}/b.asc && "
+                f"gpg --homedir {wsl_home2} --batch --import {imp} && "
+                f"gpg --homedir {wsl_home2} --batch --check-sigs bob-cert@example.org"
+            )
+            chk = subprocess.run(
+                [wsl_exe, "bash", "-lc", cmd2],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=30,
+            )
+            assert "sig!" in chk.stdout
+        finally:
+            subprocess.run([wsl_exe, "rm", "-rf", wsl_home2], check=False)
+    else:
+        assert gpg_bin is not None
+        with tempfile.TemporaryDirectory() as td2:
+            t2 = Path(td2)
+            (t2 / "gh").mkdir(mode=0o700)
+            (t2 / "a.asc").write_text(str(key.pubkey), encoding="utf-8")
+            (t2 / "b.asc").write_text(str(bob_pub), encoding="utf-8")
+            subprocess.run(
+                [gpg_bin, "--homedir", "gh", "--batch", "--import", "a.asc", "b.asc"],
+                cwd=t2,
+                check=True,
+                capture_output=True,
+            )
+            chk = subprocess.run(
+                [gpg_bin, "--homedir", "gh", "--batch", "--check-sigs", "bob-cert@example.org"],
+                cwd=t2,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            assert "sig!" in chk.stdout
+
 
 @pytest.mark.interop
 def test_sequoia_sq_cli_interop() -> None:
@@ -188,5 +237,62 @@ def test_sequoia_sq_cli_interop() -> None:
             capture_output=True,
         )
         assert dec.stdout == payload
+
+        # Test explicit opt-in sq protect() fallback + GnuPG/pgpy unlock when both exist.
+        prot_key = _make_interop_key()
+        prot_key.protect("sq-interop-pass", allow_sq_fallback=True)
+        assert prot_key.is_protected
+        reloaded_prot, _ = PGPKey.from_blob(str(prot_key))
+        assert reloaded_prot.is_protected
+        with reloaded_prot.unlock("sq-interop-pass"):
+            prot_sig = reloaded_prot.sign(b"unlocked-after-sq-protect")
+            assert bool(reloaded_prot.pubkey.verify(b"unlocked-after-sq-protect", prot_sig))
+
+        gpg_bin = shutil.which("gpg")
+        if gpg_bin is not None:
+            gh = tmp / "gpghome_prot"
+            gh.mkdir(mode=0o700)
+            (tmp / "prot.asc").write_text(str(reloaded_prot), encoding="utf-8")
+            subprocess.run(
+                [
+                    gpg_bin,
+                    "--homedir",
+                    str(gh),
+                    "--batch",
+                    "--pinentry-mode",
+                    "loopback",
+                    "--passphrase",
+                    "sq-interop-pass",
+                    "--import",
+                    "prot.asc",
+                ],
+                cwd=tmp,
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                [
+                    gpg_bin,
+                    "--homedir",
+                    str(gh),
+                    "--batch",
+                    "--yes",
+                    "--pinentry-mode",
+                    "loopback",
+                    "--passphrase",
+                    "sq-interop-pass",
+                    "--armor",
+                    "--detach-sign",
+                    "--output",
+                    "gpg_prot.sig",
+                    "msg.bin",
+                ],
+                cwd=tmp,
+                check=True,
+                capture_output=True,
+            )
+            assert bool(
+                reloaded_prot.pubkey.verify(payload, PGPSignature.from_file(tmp / "gpg_prot.sig"))
+            )
 
     assert isinstance(pgpy.__version__, str)

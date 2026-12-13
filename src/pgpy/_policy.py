@@ -19,14 +19,12 @@ import contextlib
 import contextvars
 import os
 from collections.abc import Iterator
-from dataclasses import dataclass
-from pathlib import Path
+from typing import NamedTuple
 
 from .errors import PGPInputError, PGPInputTypeError
 
 
-@dataclass(frozen=True)
-class PolicyConfig:
+class PolicyConfig(NamedTuple):
     """Immutable descriptor of the active cryptographic policy mode."""
 
     mode: str = "default"  # "default" | "legacy_algorithms" | "config_file"
@@ -72,8 +70,8 @@ def _resolve_config(
     if config_file is not None:
         if not isinstance(config_file, (str, os.PathLike)):
             raise PGPInputTypeError("config_file must be a path string or PathLike")
-        path = str(Path(config_file))
-        if not Path(path).is_file():
+        path = os.fspath(config_file)
+        if not os.path.isfile(path):
             raise PGPInputError("Policy configuration file does not exist")
         return PolicyConfig(mode="config_file", config_path=path)
     if legacy_algorithms:

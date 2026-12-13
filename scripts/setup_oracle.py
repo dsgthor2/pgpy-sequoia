@@ -27,7 +27,7 @@ ORACLE_SPECS: dict[str, tuple[str, str, str, str]] = {
     ),
     "pgpy13": (
         ".oracle-venv",
-        sys.version.split()[0],
+        f"{sys.version_info.major}.{sys.version_info.minor}",
         "https://files.pythonhosted.org/packages/source/p/pgpy13/pgpy13-0.6.1rc1.tar.gz",
         "398d71b8c5b0852c79c7b4598c0c98f7458f39b439b62068cfb49b19caaf5912",
     ),

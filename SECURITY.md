@@ -40,12 +40,30 @@ security audit. Do not describe it as audited.
   will document the status, freeze on the last verified engine window, and
   point users to maintained alternatives.
 
+## Release Attestations (PEP 740)
+
+Release artifacts published to PyPI from GitHub Trusted Publishing carry signed
+PEP 740 build provenance attestations. Verify any downloaded wheel or source tarball
+before installing:
+
+```bash
+pip install pypi-attestations
+pypi-attestations verify pypi --repository https://github.com/dsgthor2/pgpy-sequoia dist/*.whl
+```
+
 ## Known Non-Features and Security Limits
 
-- **No secret-key password-protection creation (`protect`):** `pysequoia`
-  0.1.36 has no API to encrypt/protect an unencrypted secret key. `PGPKey.protect()`
-  raises `NotImplementedError`. Reading and unlocking existing passphrase-protected
-  keys (`unlock()`) is fully supported.
+- **No native secret-key password-protection creation (`protect`):** `pysequoia`
+  0.1.36 has no native API to encrypt/protect an unencrypted secret key (tracked in
+  [`wiktor-k/pysequoia#110`](https://github.com/wiktor-k/pysequoia/issues/110)).
+  `PGPKey.protect()` raises `WontImplementError` (`NotImplementedError`) by default.
+  Callers with Sequoia's `sq` CLI on `PATH` may explicitly opt in via
+  `allow_sq_fallback=True` or `PGPY_SEQUOIA_SQ_FALLBACK=1`. Reading and unlocking
+  existing passphrase-protected keys (`unlock()`) works natively.
+- **Mixed-install guard escape hatch:** Importing `pgpy` fails closed if legacy
+  `PGPy` / `pgpy13` / `PGPym` metadata or files remain installed. Set
+  `PGPY_SEQUOIA_ALLOW_MIXED=1` only if you intentionally run an environment where the
+  import guard false-positives.
 - **Python memory and timing:** Pure-Python adapter wrappers cannot guarantee
   memory zeroization or constant-time execution for passphrase `str` objects
   passed across the Python/FFI boundary.

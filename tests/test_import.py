@@ -53,17 +53,42 @@ def test_only_engine_imports_pysequoia() -> None:
             assert not imports_sq, f"{py_file.name} must not import pysequoia directly"
 
 
-def test_mixed_pgpy_install_detection_dist_and_stale_files(tmp_path: Path) -> None:
+def test_mixed_pgpy_install_detection_dist_and_stale_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import pgpy
 
     fake_dist = mock.MagicMock()
     fake_dist.metadata = {"Name": "PGPy"}
+
+    def _fake_distribution(name: str) -> object:
+        if name == "PGPy":
+            return fake_dist
+        raise importlib.metadata.PackageNotFoundError(name)
+
     with (
-        mock.patch.object(importlib.metadata, "distributions", return_value=[fake_dist]),
-        mock.patch("pgpy.distributions", return_value=[fake_dist]),
+        mock.patch.object(importlib.metadata, "distribution", side_effect=_fake_distribution),
         pytest.raises(RuntimeError, match="pip uninstall -y PGPy"),
     ):
         pgpy._check_mixed_pgpy_install()
+
+    dist_dir = tmp_path / "site"
+    dist_dir.mkdir()
+    (dist_dir / "PGPy-0.6.0.dist-info").mkdir()
+    monkeypatch.syspath_prepend(str(dist_dir))
+    with (
+        mock.patch.object(
+            importlib.metadata,
+            "distribution",
+            side_effect=importlib.metadata.PackageNotFoundError,
+        ),
+        pytest.raises(RuntimeError, match="pip uninstall -y PGPy"),
+    ):
+        pgpy._check_mixed_pgpy_install()
+
+    monkeypatch.setenv("PGPY_SEQUOIA_ALLOW_MIXED", "1")
+    pgpy._check_mixed_pgpy_install()
+    monkeypatch.delenv("PGPY_SEQUOIA_ALLOW_MIXED")
 
     fake_pkg = tmp_path / "pgpy"
     fake_pkg.mkdir()
@@ -73,8 +98,18 @@ def test_mixed_pgpy_install_detection_dist_and_stale_files(tmp_path: Path) -> No
     fake_init = fake_pkg / "__init__.py"
     fake_init.write_text("# init", encoding="utf-8")
     with (
-        mock.patch("pgpy.distributions", return_value=[]),
+        mock.patch("pgpy._find_legacy_dists", return_value=[]),
         mock.patch("pgpy.__file__", str(fake_init)),
         pytest.raises(RuntimeError, match="pip uninstall -y PGPy pgpy13 PGPym"),
     ):
         pgpy._check_mixed_pgpy_install()
+
+
+def test_version_matches_pyproject() -> None:
+    import tomllib
+
+    import pgpy
+
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    expected = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"]
+    assert pgpy.__version__ == expected

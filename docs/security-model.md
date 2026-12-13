@@ -6,7 +6,10 @@
   parsing, signature verification, AEAD/PKESK/SKESK decryption, and key validation
   are executed in Sequoia PGP.
 - **No home-grown secret-key protection:** `PGPKey.protect()` raises `WontImplementError`
-  rather than implementing custom key wrapping in Python.
+  by default (tracked upstream in [`wiktor-k/pysequoia#110`](https://github.com/wiktor-k/pysequoia/issues/110))
+  rather than implementing custom key wrapping in Python; callers needing interim creation
+  can explicitly pass `allow_sq_fallback=True` or set `PGPY_SEQUOIA_SQ_FALLBACK=1` to
+  invoke Sequoia's `sq` binary.
 - **Fail-closed defaults:**
   - Invalid/malformed inputs raise `PGPError` subclasses (`PGPInputError` / `PGPInputTypeError`).
   - `PGPKey.verify()` returns falsy `SignatureVerification` on invalid, tampered, unsigned,

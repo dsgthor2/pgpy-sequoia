@@ -1,0 +1,31 @@
+name: Nightly Downstream Check
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apprise-downstream:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@v5
+      - name: Install GnuPG and Sequoia sq CLI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gnupg sq
+      - run: python -m pip install build
+      - run: python -m build --wheel
+      - name: Run pinned Apprise downstream PGP suite
+        env:
+          PGPY_SEQUOIA_SQ_FALLBACK: "1"
+        run: |
+          WHEEL=$(ls dist/*.whl | head -n1)
+          python tests/downstream/run_downstream.py apprise --wheel "$WHEEL" --i-approve-third-party-exec

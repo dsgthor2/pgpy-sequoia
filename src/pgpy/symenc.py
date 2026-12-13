@@ -1,3 +1,4 @@
+# pgpy-sequoia shim
 """Gated shim for PGPy's low-level ``pgpy.symenc`` module."""
 
 from __future__ import annotations

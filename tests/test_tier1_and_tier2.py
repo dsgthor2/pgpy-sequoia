@@ -266,14 +266,11 @@ def test_unsupported_methods_raise_not_implemented_with_docs_link() -> None:
     assert "api-matrix" in str(exc_info.value)
 
     for call in (
-        lambda: k.certify(k),
         lambda: k.bind(k),
         lambda: k.revoker(k),
-        lambda: k.self_verify(),
-        lambda: k.check_soundness(),
-        lambda: k.is_considered_insecure(),
         lambda: PGPSignature.new(),
-        lambda: k.userids[0].attested_to([]),
+        lambda: k.userids[0].selfsig.make_onepass(),  # type: ignore[union-attr]
+        lambda: k.userids[0].selfsig.target_signature,  # type: ignore[union-attr]
         lambda: PGPKey.new(PubKeyAlgorithm.RSAEncryptOrSign, 2048, created=k.created),
     ):
         with pytest.raises(NotImplementedError, match="api-matrix"):

@@ -80,7 +80,9 @@ def _build_corpus_payloads() -> list[tuple[str, bytes, bool]]:
         ("PGPym-0.6.2-py312", ".oracle-pgpym-venv"),
     ],
 )
-def test_differential_corpus_300_plus_cases(oracle_label: str, venv_name: str) -> None:
+def test_differential_corpus_300_plus_cases(
+    oracle_label: str, venv_name: str, tmp_path: Path
+) -> None:
     py_exe = _find_oracle(venv_name)
     if py_exe is None:
         pytest.skip(f"Oracle environment {venv_name} not provisioned")
@@ -449,3 +451,26 @@ def test_differential_corpus_300_plus_cases(oracle_label: str, venv_name: str) -
     assert not mismatches, (
         f"{oracle_label} mismatches ({len(mismatches)}/{total}): {mismatches[:8]}"
     )
+
+    # Decrypted file payload fidelity (UTF-8 text vs binary non-UTF-8 vs format='b')
+    txt_f = tmp_path / "sample.txt"
+    bin_f = tmp_path / "sample.bin"
+    bin_utf8_f = tmp_path / "utf8.bin"
+    txt_f.write_bytes(b"differential utf8 file")
+    bin_f.write_bytes(b"\x00\xff\x01binary file")
+    bin_utf8_f.write_bytes(b"ascii in bin file")
+
+    lk_rsa = layer_keys["l_rsa2048"]
+    for src_path, fmt, expect_text in (
+        (txt_f, None, True),
+        (bin_f, None, False),
+        (bin_utf8_f, "b", False),
+    ):
+        msg_file = PGPMessage.new(src_path, file=True, format=fmt)
+        dec_file = lk_rsa.decrypt(lk_rsa.pubkey.encrypt(msg_file))
+        if expect_text:
+            assert isinstance(dec_file.message, str)
+            assert dec_file.message == src_path.read_text(encoding="utf-8")
+        else:
+            assert isinstance(dec_file.message, (bytes, bytearray))
+            assert bytes(dec_file.message) == src_path.read_bytes()
