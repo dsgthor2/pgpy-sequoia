@@ -747,9 +747,33 @@ def inspect_primary_key(
     raise PGPKeyError("Certificate lacks a primary key packet")
 
 
+def cert_expiration(cert: sq.Cert) -> datetime | None:
+    """Return certificate expiration datetime safely (None if unbound/invalid)."""
+    try:
+        return cert.expiration
+    except RuntimeError:
+        return None
+
+
+def cert_is_revoked(cert: sq.Cert) -> bool:
+    """Return certificate revocation state safely."""
+    try:
+        return bool(cert.is_revoked)
+    except RuntimeError:
+        return False
+
+
+def _cert_uid_strings(cert: sq.Cert) -> list[str]:
+    """Return active User ID strings safely even if certificate lacks a valid binding."""
+    try:
+        return [str(u) for u in cert.user_ids]
+    except RuntimeError:
+        return []
+
+
 def inspect_userids(cert: sq.Cert) -> list[UserIDInfo]:
     """Extract active (non-revoked) User ID metadata and signatures from *cert*."""
-    active_uids = {str(u) for u in cert.user_ids}
+    active_uids = set(_cert_uid_strings(cert))
     cert_fp = Fingerprint(cert.fingerprint)
     cert_kid = cert_fp.keyid
     pkts = list(sq_packet.PacketPile.from_bytes(bytes(cert)))
@@ -1285,9 +1309,9 @@ def check_cert_self_verify(cert: sq.Cert) -> SecurityIssues:
         issues |= SecurityIssues.Invalid
         checked = cert
 
-    if checked.is_revoked:
+    if cert_is_revoked(checked):
         issues |= SecurityIssues.Revoked
-    exp = checked.expiration
+    exp = cert_expiration(checked)
     if exp is not None:
         from datetime import timezone
 

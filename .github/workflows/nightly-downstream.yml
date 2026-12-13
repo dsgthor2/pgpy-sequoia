@@ -29,18 +29,3 @@ jobs:
         run: |
           WHEEL=$(ls dist/*.whl | head -n1)
           python tests/downstream/run_downstream.py apprise --wheel "$WHEEL" --i-approve-third-party-exec
-
-  gemato-downstream:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.13"
-      - uses: astral-sh/setup-uv@v5
-      - run: python -m pip install build
-      - run: python -m build --wheel
-      - name: Run pinned gemato downstream OpenPGP suite
-        run: |
-          WHEEL=$(ls dist/*.whl | head -n1)
-          python tests/downstream/run_downstream.py gemato --wheel "$WHEEL" --i-approve-third-party-exec

@@ -1040,8 +1040,7 @@ class PGPKey(Armorable):
     def expires_at(self) -> datetime | None:
         if self._subkey_info is not None:
             return self._subkey_info.expires_at
-        exp: datetime | None = self._require_cert().expiration
-        return exp
+        return _engine.cert_expiration(self._require_cert())
 
     @property
     def is_expired(self) -> bool:
@@ -1054,7 +1053,7 @@ class PGPKey(Armorable):
     def is_revoked(self) -> bool:
         if self._subkey_info is not None:
             return self._subkey_info.is_revoked
-        return bool(self._require_cert().is_revoked)
+        return _engine.cert_is_revoked(self._require_cert())
 
     @property
     def revocation_signatures(self) -> list[PGPSignature]:

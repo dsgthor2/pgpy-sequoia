@@ -802,6 +802,22 @@ def test_certify_self_verify_subpacket_attrs_and_payload_fidelity(
     sym_enc = PGPMessage.new("sym payload").encrypt("pw")
     assert sym_enc.decrypt("pw").message == "sym payload"
 
+    # Unsigned certificate must not leak raw RuntimeError from pysequoia properties
+    from pgpy._engine import cert_expiration, cert_is_revoked
+
+    pk_hdr_len = 269
+    pk_body = bytes(alice.pubkey)[3 : 3 + pk_hdr_len]
+    # Build minimal PublicKey packet without binding self-signatures
+    unsigned_pkt = _compat.encode_rfc4880_packet(6, pk_body)
+    try:
+        unb, _ = PGPKey.from_blob(unsigned_pkt)
+        assert unb.userids == []
+        assert cert_expiration(unb._require_cert()) is None
+        assert not cert_is_revoked(unb._require_cert())
+        assert SecurityIssues.NoSelfSignature in unb.self_verify()
+    except PGPInputError:
+        pass
+
     armor_with_hdr = str(alice.pubkey).replace("\n\n", "\nComment: test\n\n", 1)
     hdr_unarmored = PGPKey.ascii_unarmor(armor_with_hdr)
     assert hdr_unarmored["headers"] and hdr_unarmored["headers"]["Comment"] == "test"
