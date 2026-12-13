@@ -58,7 +58,7 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: python -m pip install -e ".[dev]"
       - name: Cache differential oracle virtualenvs
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             .uv-python
