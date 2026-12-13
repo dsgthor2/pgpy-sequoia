@@ -106,10 +106,12 @@ def test_mixed_pgpy_install_detection_dist_and_stale_files(
 
 
 def test_version_matches_pyproject() -> None:
-    import tomllib
+    import re
 
     import pgpy
 
     pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
-    expected = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"]
-    assert pgpy.__version__ == expected
+    text = pyproject.read_text(encoding="utf-8")
+    match = re.search(r'^version\s*=\s*"([^"]+)"', text, flags=re.MULTILINE)
+    assert match is not None
+    assert pgpy.__version__ == match.group(1)

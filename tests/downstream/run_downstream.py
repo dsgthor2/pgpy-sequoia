@@ -18,9 +18,9 @@ PINNED_TARGETS = {
         "repo": "https://github.com/caronc/apprise.git",
         "commit": "9d71fe7a2a5da81cbefbe82453ab5e8d4c75398e",
         "tests": [
-            "test/test_utils_pgp.py",
-            "test/test_plugin_email.py",
-            "test/test_plugin_deltachat.py",
+            "tests/test_utils_pgp.py",
+            "tests/test_plugin_email.py",
+            "tests/test_plugin_deltachat.py",
         ],
     },
     "gemato": {
@@ -58,7 +58,17 @@ def run_target(name: str, wheel_path: Path, commit: str | None) -> int:
         win_py = venv_dir / "Scripts/python.exe"
         py = win_py if win_py.exists() else venv_dir / "bin/python"
         subprocess.run(
-            [uv, "pip", "install", "--python", str(py), str(repo_dir), "pytest"],
+            [
+                uv,
+                "pip",
+                "install",
+                "--python",
+                str(py),
+                str(repo_dir),
+                "pytest",
+                "mock",
+                "pytest-mock",
+            ],
             check=True,
         )
         subprocess.run(
