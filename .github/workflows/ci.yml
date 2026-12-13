@@ -48,6 +48,8 @@ jobs:
 
   differential:
     runs-on: ubuntu-latest
+    env:
+      UV_PYTHON_INSTALL_DIR: ${{ github.workspace }}/.uv-python
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -59,10 +61,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
+            .uv-python
             .oracle-060-venv
             .oracle-venv
             .oracle-pgpym-venv
-          key: ${{ runner.os }}-oracles-v1-${{ hashFiles('pyproject.toml', 'scripts/setup_oracle.py', 'tests/differential/oracle_worker.py') }}
+          key: ${{ runner.os }}-oracles-v2-${{ hashFiles('pyproject.toml', 'scripts/setup_oracle.py', 'tests/differential/oracle_worker.py') }}
       - run: python scripts/setup_oracle.py --oracle all
       - run: pytest -m differential -v
 

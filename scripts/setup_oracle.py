@@ -57,14 +57,25 @@ def ensure_oracle(
     uv = shutil.which("uv")
     if uv is None:
         raise RuntimeError("uv is required on PATH to provision oracle environments")
+    py_exe = venv_dir / "Scripts" / "python.exe"
+    if not py_exe.exists():
+        py_exe = venv_dir / "bin" / "python"
     if (
-        not (venv_dir / "Scripts" / "python.exe").exists()
-        and not (venv_dir / "bin" / "python").exists()
+        py_exe.exists()
+        and subprocess.run(  # noqa: S603
+            [str(py_exe), "-c", "import pgpy"],
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
     ):
-        subprocess.run(  # noqa: S603
-            [uv, "venv", str(venv_dir), "--python", python_version],
-            check=True,
-        )
+        print("Oracle cached:", py_exe)
+        return
+
+    venv_cmd = [uv, "venv", str(venv_dir), "--python", python_version]
+    if venv_dir.exists():
+        venv_cmd.append("--clear")
+    subprocess.run(venv_cmd, check=True)  # noqa: S603
     py_exe = venv_dir / "Scripts" / "python.exe"
     if not py_exe.exists():
         py_exe = venv_dir / "bin" / "python"

@@ -57,18 +57,10 @@ def run_target(name: str, wheel_path: Path, commit: str | None) -> int:
         subprocess.run([uv, "venv", str(venv_dir)], check=True)
         win_py = venv_dir / "Scripts/python.exe"
         py = win_py if win_py.exists() else venv_dir / "bin/python"
+        extra_target = f"{repo_dir}[all-plugins]" if name == "apprise" else str(repo_dir)
+        extra_deps = ["pytest", "mock", "pytest-mock"] if name == "apprise" else ["pytest"]
         subprocess.run(
-            [
-                uv,
-                "pip",
-                "install",
-                "--python",
-                str(py),
-                str(repo_dir),
-                "pytest",
-                "mock",
-                "pytest-mock",
-            ],
+            [uv, "pip", "install", "--python", str(py), extra_target, *extra_deps],
             check=True,
         )
         subprocess.run(
