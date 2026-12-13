@@ -83,17 +83,20 @@ def test_gnupg_cli_interop() -> None:
             tmp = Path(td)
             home = tmp / "gnupghome"
             home.mkdir(mode=0o700)
-            sec_f = tmp / "sec.asc"
-            msg_f = tmp / "msg.bin"
-            sig_f = tmp / "msg.sig"
-            gpg_sig_f = tmp / "gpg.sig"
-            gpg_enc_f = tmp / "gpg.enc"
-            sec_f.write_text(str(key), encoding="utf-8")
-            msg_f.write_bytes(payload)
-            sig_f.write_text(str(sig), encoding="utf-8")
+            (tmp / "sec.asc").write_text(str(key), encoding="utf-8")
+            (tmp / "msg.bin").write_bytes(payload)
+            (tmp / "msg.sig").write_text(str(sig), encoding="utf-8")
 
+            # Use relative paths with cwd=tmp so both native GnuPG and MSYS2/Git gpg.exe work.
             subprocess.run(
-                [gpg_bin, "--homedir", str(home), "--batch", "--import", str(sec_f)],
+                [gpg_bin, "--homedir", "gnupghome", "--batch", "--import", "sec.asc"],
+                cwd=tmp,
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                [gpg_bin, "--homedir", "gnupghome", "--batch", "--verify", "msg.sig", "msg.bin"],
+                cwd=tmp,
                 check=True,
                 capture_output=True,
             )
@@ -101,28 +104,16 @@ def test_gnupg_cli_interop() -> None:
                 [
                     gpg_bin,
                     "--homedir",
-                    str(home),
-                    "--batch",
-                    "--verify",
-                    str(sig_f),
-                    str(msg_f),
-                ],
-                check=True,
-                capture_output=True,
-            )
-            subprocess.run(
-                [
-                    gpg_bin,
-                    "--homedir",
-                    str(home),
+                    "gnupghome",
                     "--batch",
                     "--yes",
                     "--armor",
                     "--detach-sign",
                     "--output",
-                    str(gpg_sig_f),
-                    str(msg_f),
+                    "gpg.sig",
+                    "msg.bin",
                 ],
+                cwd=tmp,
                 check=True,
                 capture_output=True,
             )
@@ -130,7 +121,7 @@ def test_gnupg_cli_interop() -> None:
                 [
                     gpg_bin,
                     "--homedir",
-                    str(home),
+                    "gnupghome",
                     "--batch",
                     "--yes",
                     "--trust-model",
@@ -140,14 +131,15 @@ def test_gnupg_cli_interop() -> None:
                     "--recipient",
                     "interop@example.org",
                     "--output",
-                    str(gpg_enc_f),
-                    str(msg_f),
+                    "gpg.enc",
+                    "msg.bin",
                 ],
+                cwd=tmp,
                 check=True,
                 capture_output=True,
             )
-            gpg_sig = gpg_sig_f.read_text(encoding="utf-8")
-            gpg_enc = gpg_enc_f.read_text(encoding="utf-8")
+            gpg_sig = (tmp / "gpg.sig").read_text(encoding="utf-8")
+            gpg_enc = (tmp / "gpg.enc").read_text(encoding="utf-8")
 
     assert bool(key.pubkey.verify(payload, PGPSignature.from_blob(gpg_sig)))
     assert key.decrypt(PGPMessage.from_blob(gpg_enc)).message == payload.decode("utf-8")
