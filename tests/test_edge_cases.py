@@ -224,6 +224,10 @@ def test_key_variants_subkeys_revocation_and_keyring(tmp_path: Path) -> None:
         )
     with pytest.raises(WontImplementError):
         k.add_subkey(PGPKey.new(PubKeyAlgorithm.RSAEncryptOrSign, 3072), usage={KeyFlags.Sign})
+    with pytest.raises(WontImplementError):
+        k.add_subkey(k2, usage={KeyFlags.Sign})
+    with pytest.raises(WontImplementError):
+        k.add_subkey(k2)
 
     # Signed encryption via user=
     enc_signed = k2.pubkey.encrypt("signed-and-encrypted", user=k)
@@ -264,6 +268,7 @@ def test_key_variants_subkeys_revocation_and_keyring(tmp_path: Path) -> None:
         _ = k._require_cert() and None
         # Direct engine check for empty recipient list
         from pgpy import _engine
+
         _engine.encrypt_for_recipients(b"x", [])
 
     # Keyring extra paths
@@ -464,4 +469,3 @@ def test_locked_keys_policy_and_remaining_branches(tmp_path: Path) -> None:
     with policy_context(config_file=pol_file):
         assert k.pubkey.verify(b"bin payload", raw_sig) or True
     set_policy()
-

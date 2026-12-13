@@ -338,3 +338,25 @@ def test_downstream_call_patterns_apprise_and_edx() -> None:
     assert key.pubkey.verify("Alert message", sig)
     enc = key.pubkey.encrypt(PGPMessage.new("Alert message"))
     assert key.decrypt(enc).message == "Alert message"
+
+
+def test_tier1_edx_enterprise_validator_pattern() -> None:
+    """Reproduce openedx/edx-enterprise src/enterprise/validators.py::validate_pgp_key."""
+    import pgpy
+
+    def validate_pgp_key(pgp_key: object) -> bool:
+        try:
+            pgpy.PGPKey.from_blob(pgp_key)  # type: ignore[arg-type]
+            return True
+        except (ValueError, TypeError):
+            return False
+
+    key = PGPKey.new(PubKeyAlgorithm.RSAEncryptOrSign, 2048)
+    key.add_uid(PGPUID.new("edX Learner", email="edx@example.org"))
+
+    assert validate_pgp_key(str(key.pubkey)) is True
+    assert validate_pgp_key(str(key)) is True
+    assert validate_pgp_key("") is False
+    assert validate_pgp_key("not a pgp key") is False
+    assert validate_pgp_key(None) is False
+    assert validate_pgp_key(12345) is False

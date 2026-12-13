@@ -82,6 +82,8 @@ Note: revoked and expired keys remain rejected regardless of algorithm policy.
 ## Licence & Scope
 
 `pgpy-sequoia`'s own source code is licensed under **Apache-2.0** (see `LICENSE`).
-It depends on `pysequoia` (Apache-2.0) under that project's terms (see `NOTICE`).
+It depends on `pysequoia` (`Apache-2.0`), whose upstream wheels bundle `sequoia-openpgp`
+and `sequoia-policy-config` (`LGPL-2.0-or-later`, built with pure-Rust `crypto-rust`
+crates) under those projects' terms (see `NOTICE`).
 This package is a compatibility layer, not an independent OpenPGP implementation,
 and has **not** undergone an independent cryptographic audit.

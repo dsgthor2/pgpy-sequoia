@@ -3,6 +3,8 @@ site_description: A maintained PGPy-compatible OpenPGP library over Sequoia PGP 
 repo_url: https://github.com/dsgthor2/pgpy-sequoia
 theme:
   name: material
+exclude_docs: |
+  drafts/
 nav:
   - Home: index.md
   - Quick Start & Migration: migration.md
@@ -11,4 +13,4 @@ nav:
   - Behaviour Differences & Policy: differences.md
   - Post-Quantum OpenPGP: post-quantum.md
   - Security Model & Threat Model: security-model.md
-  - Changelog: ../CHANGELOG.md
+  - Changelog: changelog.md

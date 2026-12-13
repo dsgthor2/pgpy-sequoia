@@ -37,8 +37,10 @@ def test_only_engine_imports_pysequoia() -> None:
                 for alias in node.names:
                     if alias.name == "pysequoia" or alias.name.startswith("pysequoia."):
                         imports_sq = True
-            elif isinstance(node, ast.ImportFrom) and node.module and (
-                node.module == "pysequoia" or node.module.startswith("pysequoia.")
+            elif (
+                isinstance(node, ast.ImportFrom)
+                and node.module
+                and (node.module == "pysequoia" or node.module.startswith("pysequoia."))
             ):
                 imports_sq = True
         if py_file.name == "_engine.py":

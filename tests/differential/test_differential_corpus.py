@@ -77,6 +77,7 @@ def _build_corpus_payloads() -> list[tuple[str, bytes, bool]]:
     [
         ("PGPy-0.6.0-py312", ".oracle-060-venv"),
         ("pgpy13-py313", ".oracle-venv"),
+        ("PGPym-0.6.2-py312", ".oracle-pgpym-venv"),
     ],
 )
 def test_differential_corpus_300_plus_cases(oracle_label: str, venv_name: str) -> None:
@@ -269,9 +270,7 @@ def test_differential_corpus_300_plus_cases(oracle_label: str, venv_name: str) -
             sec, _ = layer_loaded[kid]
             dec = sec.decrypt(PGPMessage.from_blob(out["msg"]))
             dec_raw = (
-                dec.message.encode("utf-8")
-                if isinstance(dec.message, str)
-                else bytes(dec.message)
+                dec.message.encode("utf-8") if isinstance(dec.message, str) else bytes(dec.message)
             )
             if dec_raw == payload:
                 classifications["match"] += 1
@@ -280,9 +279,7 @@ def test_differential_corpus_300_plus_cases(oracle_label: str, venv_name: str) -
         elif op == "encrypt_sym":
             dec = PGPMessage.from_blob(out["msg"]).decrypt(item["passphrase"])
             dec_raw = (
-                dec.message.encode("utf-8")
-                if isinstance(dec.message, str)
-                else bytes(dec.message)
+                dec.message.encode("utf-8") if isinstance(dec.message, str) else bytes(dec.message)
             )
             if dec_raw == payload:
                 classifications["match"] += 1

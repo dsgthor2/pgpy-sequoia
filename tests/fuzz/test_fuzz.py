@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
@@ -9,6 +11,9 @@ from hypothesis import strategies as st
 from pgpy import PGPUID, PGPKey, PGPMessage, PGPSignature
 from pgpy.constants import PubKeyAlgorithm
 from pgpy.errors import PGPError
+
+_FUZZ_EXAMPLES = int(os.environ.get("HYPOTHESIS_MAX_EXAMPLES", "120"))
+_FUZZ_EXAMPLES_COMPACT = max(80, (_FUZZ_EXAMPLES * 2) // 3)
 
 
 def _base_key() -> PGPKey:
@@ -24,7 +29,7 @@ _SAMPLE_SIG_BYTES = bytes(_SAMPLE_KEY.sign(b"fuzz message"))
 
 
 @pytest.mark.fuzz
-@settings(max_examples=120, suppress_health_check=[HealthCheck.too_slow])
+@settings(max_examples=_FUZZ_EXAMPLES, suppress_health_check=[HealthCheck.too_slow])
 @given(data=st.binary(min_size=0, max_size=512))
 def test_fuzz_random_bytes_fail_with_pgperror(data: bytes) -> None:
     for fn in (PGPKey.from_blob, PGPMessage.from_blob, PGPSignature.from_blob):
@@ -50,7 +55,7 @@ _HASH2_OFFSETS = _hash2_offsets(_SAMPLE_SIG_BYTES)
 
 
 @pytest.mark.fuzz
-@settings(max_examples=120, suppress_health_check=[HealthCheck.too_slow])
+@settings(max_examples=_FUZZ_EXAMPLES, suppress_health_check=[HealthCheck.too_slow])
 @given(
     idx=st.integers(min_value=0, max_value=len(_SAMPLE_SIG_BYTES) - 1),
     xor=st.integers(min_value=1, max_value=255),
@@ -69,7 +74,7 @@ def test_fuzz_mutated_signature_never_verifies(idx: int, xor: int) -> None:
 
 
 @pytest.mark.fuzz
-@settings(max_examples=80, suppress_health_check=[HealthCheck.too_slow])
+@settings(max_examples=_FUZZ_EXAMPLES_COMPACT, suppress_health_check=[HealthCheck.too_slow])
 @given(
     idx=st.integers(min_value=0, max_value=len(_SAMPLE_PUB_BYTES) - 1),
     xor=st.integers(min_value=1, max_value=255),
@@ -84,7 +89,7 @@ def test_fuzz_mutated_key_either_parses_or_raises_pgperror(idx: int, xor: int) -
 
 
 @pytest.mark.fuzz
-@settings(max_examples=80, suppress_health_check=[HealthCheck.too_slow])
+@settings(max_examples=_FUZZ_EXAMPLES_COMPACT, suppress_health_check=[HealthCheck.too_slow])
 @given(
     idx=st.integers(min_value=0, max_value=len(_SAMPLE_MSG_BYTES) - 1),
     xor=st.integers(min_value=1, max_value=255),

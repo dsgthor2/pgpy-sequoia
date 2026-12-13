@@ -1,6 +1,8 @@
 .venv/
 .oracle-venv/
 .oracle-060-venv/
+.oracle-pgpym-venv/
+sbom.cdx.json
 __pycache__/
 *.py[cod]
 *$py.class

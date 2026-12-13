@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PINNED_TARGETS = {
     "apprise": {
         "repo": "https://github.com/caronc/apprise.git",
+        "commit": "9d71fe7a2a5da81cbefbe82453ab5e8d4c75398e",
         "tests": [
             "test/test_utils_pgp.py",
             "test/test_plugin_email.py",
@@ -24,7 +25,13 @@ PINNED_TARGETS = {
     },
     "gemato": {
         "repo": "https://github.com/gentoo/gemato.git",
+        "commit": "3fb1ce97da9546fbd7b079884403f95537fb6e3f",
         "tests": ["tests/test_openpgp.py"],
+    },
+    "edx-enterprise": {
+        "repo": "https://github.com/openedx/edx-enterprise.git",
+        "commit": "e392fb55ad19ee5e43c2b8afa3408eba120407c4",
+        "tests": ["src/enterprise/tests/test_validators.py"],
     },
 }
 
@@ -35,16 +42,17 @@ def run_target(name: str, wheel_path: Path, commit: str | None) -> int:
     if uv is None or git is None:
         raise RuntimeError("uv and git are required")
     spec = PINNED_TARGETS[name]
+    resolved_commit = commit or spec.get("commit")
     with tempfile.TemporaryDirectory(prefix=f"pgpy-downstream-{name}-") as tmp:
         tmp_path = Path(tmp)
         repo_dir = tmp_path / name
         subprocess.run([git, "clone", "--depth", "1", spec["repo"], str(repo_dir)], check=True)
-        if commit:
+        if resolved_commit:
             subprocess.run(
-                [git, "-C", str(repo_dir), "fetch", "--depth", "1", "origin", commit],
+                [git, "-C", str(repo_dir), "fetch", "--depth", "1", "origin", resolved_commit],
                 check=True,
             )
-            subprocess.run([git, "-C", str(repo_dir), "checkout", commit], check=True)
+            subprocess.run([git, "-C", str(repo_dir), "checkout", resolved_commit], check=True)
         venv_dir = tmp_path / "venv"
         subprocess.run([uv, "venv", str(venv_dir)], check=True)
         win_py = venv_dir / "Scripts/python.exe"

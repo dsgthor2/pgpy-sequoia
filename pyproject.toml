@@ -99,6 +99,7 @@ addopts = "-q --strict-markers"
 markers = [
     "differential: differential tests against a PGPy oracle environment",
     "fuzz: long-running hypothesis fuzz tests",
+    "interop: CLI interoperability tests against gpg / sq",
     "security: fail-closed security property tests",
     "contract: engine contract tests pinning pysequoia surface",
 ]

@@ -17,11 +17,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - run: python -m pip install -e ".[dev]" pip-audit
+      - run: python -m pip install -e ".[dev]" pip-audit cyclonedx-bom
       - run: ruff check src tests
+      - run: ruff format --check src tests
       - run: mypy src
       - run: bandit -r src
       - run: pip-audit
+      - run: cyclonedx-py environment -o sbom.cdx.json
 
   test:
     strategy:
@@ -43,6 +45,20 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: python -m pip install -e ".[dev]"
       - run: pytest --cov=pgpy
+
+  cli-interop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install GnuPG and Sequoia sq CLI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gnupg sq
+      - run: python -m pip install -e ".[dev]"
+      - run: pytest -m interop -v
 
   package-check:
     runs-on: ubuntu-latest

@@ -36,6 +36,7 @@ from .errors import (
     PGPInputError,
     PGPInputTypeError,
     PGPKeyError,
+    PGPKeyLookupError,
     not_implemented,
 )
 
@@ -155,6 +156,10 @@ class PGPUID:
     @property
     def userid(self) -> str:
         return str(self)
+
+    @property
+    def image(self) -> bytes | None:
+        return None
 
     @property
     def is_primary(self) -> bool:
@@ -763,7 +768,7 @@ class PGPKey:
                 "PGPKey.add_subkey",
                 f"unsupported subkey KeyFlags: {[f.name for f in unsupported]}",
             )
-        if key._pending_alg is not None:
+        if key._cert is None and key._pending_alg is not None:
             prim_alg, prim_size, _ = _engine.inspect_primary_key(cert)
             same_family = (
                 key._pending_alg
@@ -790,6 +795,11 @@ class PGPKey:
                     "PGPKey.add_subkey",
                     "adding a subkey with a different key size is not supported by pysequoia",
                 )
+        else:
+            raise not_implemented(
+                "PGPKey.add_subkey",
+                "attaching an already-initialized subkey is not supported by pysequoia 0.1.36",
+            )
         if usage and not any(
             usage <= sk.key_flags or (usage & sk.key_flags) for sk in _engine.inspect_subkeys(cert)
         ):
@@ -858,7 +868,7 @@ class PGPKey:
         """Revoke the matching User ID on this key."""
         uid = self.get_uid(search)
         if uid is None:
-            raise PGPKeyError(f"User ID {search!r} not found")
+            raise PGPKeyLookupError(f"User ID {search!r} not found")
         tsk = self._require_tsk()
         pw = self._effective_pw()
         if self.is_protected and pw is None:
@@ -1220,6 +1230,7 @@ class PGPKeyring:
     def __init__(self, *args: PGPKey | str | bytes | bytearray | os.PathLike[str]) -> None:
         self._keys: dict[Fingerprint, PGPKey] = {}
         self._by_id: dict[str, Fingerprint] = {}
+        self._by_uid: dict[str, Fingerprint] = {}
         if args:
             self.load(*args)
 
@@ -1237,6 +1248,10 @@ class PGPKeyring:
         self._by_id[str(pfp)] = pfp
         self._by_id[pfp.keyid] = pfp
         self._by_id[pfp.shortid] = pfp
+        for uid in key.userids:
+            for alias in (uid.name, uid.email, uid.comment, str(uid)):
+                if alias:
+                    self._by_uid[alias] = pfp
         added.append(pfp)
         return added
 
@@ -1279,13 +1294,14 @@ class PGPKeyring:
         for fp in targets:
             self._keys.pop(fp, None)
         self._by_id = {k: v for k, v in self._by_id.items() if v not in target_set}
+        self._by_uid = {k: v for k, v in self._by_uid.items() if v not in target_set}
 
     def _resolve_fp(self, identifier: object) -> Fingerprint | None:
         if isinstance(identifier, Fingerprint):
             return identifier if identifier in self._keys else None
         if isinstance(identifier, str):
             norm = re.sub(r"\s+", "", identifier).upper()
-            return self._by_id.get(norm)
+            return self._by_id.get(norm) or self._by_uid.get(identifier)
         return None
 
     @contextlib.contextmanager
@@ -1300,8 +1316,7 @@ class PGPKeyring:
         """Return matching fingerprints filtered by ``keyhalf`` and ``keytype``."""
         out: set[Fingerprint] = set()
         for fp, k in self._keys.items():
-            if keyhalf == "public" and not k.is_public:
-                continue
+            # Every secret OpenPGP key carries a public half, matching PGPy's keyring semantics.
             if keyhalf == "private" and k.is_public:
                 continue
             if keytype == "primary" and not k.is_primary:

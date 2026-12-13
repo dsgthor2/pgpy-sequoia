@@ -6,11 +6,11 @@ Version 2.0 (see LICENSE).
 
 Dependencies and third-party notices:
 - pysequoia (https://github.com/wiktor-k/pysequoia): Apache License 2.0.
-  The pysequoia Python wheels bundle Sequoia PGP (sequoia-openpgp, configured
-  with crypto-rust in the pysequoia repository) and Rust dependencies. The
-  pysequoia 0.1.36 wheel ships an Apache-2.0 LICENSE file and no separate
-  third-party notice inside its dist-info directory; consult the upstream
-  pysequoia repository Cargo.lock for full crate licensing details.
+  The pysequoia wheels (0.1.36+) depend on Sequoia PGP (`sequoia-openpgp`
+  2.6.0, `sequoia-policy-config` 0.8.2 — both licensed `LGPL-2.0-or-later`)
+  built with the pure-Rust `crypto-rust` backend (`ed25519-dalek`, `ml-dsa`,
+  `ml-kem`, etc., without Nettle or OpenSSL). Consult the upstream pysequoia
+  repository Cargo.toml / Cargo.lock for complete crate licensing details.
 - Compatibility interface design and behavioral specifications are derived
   from PGPy's public documentation and observed behavior; no PGPy source code
   is copied into src/pgpy/. Where test cases are adapted from PGPy test ideas,

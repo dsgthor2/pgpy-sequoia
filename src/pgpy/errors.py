@@ -39,6 +39,10 @@ class PGPKeyError(PGPError):
     """Raised when key generation, loading, or modification fails."""
 
 
+class PGPKeyLookupError(PGPKeyError, KeyError):
+    """Raised when a key or User ID lookup fails (matches PGPy KeyError & PGPKeyError)."""
+
+
 class PGPInputError(PGPError, ValueError):
     """Malformed OpenPGP input or invalid parameter value.
 
