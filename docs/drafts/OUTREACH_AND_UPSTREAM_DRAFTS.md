@@ -30,7 +30,7 @@ We noticed `apprise/utils/pgp.py` currently injects an `imghdr` shim so legacy `
 
 We built `pgpy-sequoia` (Apache-2.0), a drop-in `import pgpy` compatibility layer backed by `pysequoia` (Sequoia PGP) that works natively on Python 3.10–3.14 without `imghdr` and enforces self-signatures, revocations, and expiration.
 
-One note up front: `pgpy-sequoia` reads and unlocks passphrase-protected keys (`is_protected` / `unlock()`), which matches Apprise's production behavior, while `PGPKey.protect()` raises `NotImplementedError` (affecting only fixture creation in `test_private_key_rejects_passphrase_protected`, where a static pre-protected key fixture works).
+One note up front: `pgpy-sequoia` reads and unlocks passphrase-protected keys (`is_protected` / `unlock()`), and `add_uid()` generates a primary key together with signing and encryption subkeys automatically via Sequoia PGP, while `PGPKey.protect()` and `PGPKey.add_subkey()` raise `WontImplementError` (`NotImplementedError`) on `pysequoia` 0.1.36 (affecting keygen/fixture creation in `apprise` until `pysequoia` adds subkey-attachment / key-protection APIs).
 
 If helpful, we can share the test report against Apprise's PGP suite and open a small non-intrusive documentation/compatibility PR.
 
@@ -68,5 +68,5 @@ Hi `edx-enterprise` maintainers,
 
 **Suggested Entry:**
 ```markdown
-* [pgpy-sequoia](https://github.com/<owner>/pgpy-sequoia) - Maintained PGPy-compatible OpenPGP library over Sequoia PGP (`pysequoia`) for Python 3.10–3.14 with strict verification and RFC 9580/9980 post-quantum support.
+* [pgpy-sequoia](https://github.com/dsgthor2/pgpy-sequoia) - Maintained PGPy-compatible OpenPGP library over Sequoia PGP (`pysequoia`) for Python 3.10–3.14 with strict verification and RFC 9580/9980 post-quantum support.
 ```

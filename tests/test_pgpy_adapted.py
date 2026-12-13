@@ -6,8 +6,9 @@ Exclusions from upstream PGPy 0.6.0's suite (documented in docs/api-matrix.md):
   internals replaced by pysequoia (fail closed or not exposed).
 - Internal packet-mutation or unsupported management APIs tested in upstream
   test_05_actions.py / test_10_exceptions.py (e.g. PGPKey.protect(), empty
-  PGPKey().parse(), certify()/bind()/revoker(), _key/_signature.subpackets,
-  photo PGPUID) raise PGPNotImplementedError (WontImplementError) under Sequoia.
+  PGPKey().parse(), add_subkey(), certify()/bind()/revoker(),
+  _key/_signature.subpackets, photo PGPUID) raise WontImplementError
+  under Sequoia.
 - Weak/deprecated defaults (RSA-1024, DSA, MD5, SHA-1, CAST5, unauthenticated
   warnings) are rejected by default under Sequoia's strict policy.
 """
@@ -42,7 +43,7 @@ from pgpy.pgp import Fingerprint
 
 
 def _make_rsa(
-    name: str = "Alice", email: str = "alice@example.org", *, with_subkey: bool = True
+    name: str = "Alice", email: str = "alice@example.org", *, require_subkeys: bool = True
 ) -> PGPKey:
     key = PGPKey.new(PubKeyAlgorithm.RSAEncryptOrSign, 2048)
     key.add_uid(
@@ -52,9 +53,8 @@ def _make_rsa(
         ciphers=[SymmetricKeyAlgorithm.AES256],
         compression=[CompressionAlgorithm.ZLIB],
     )
-    if with_subkey:
-        sub = PGPKey.new(PubKeyAlgorithm.RSAEncryptOrSign, 2048)
-        key.add_subkey(sub, usage={KeyFlags.EncryptCommunications, KeyFlags.EncryptStorage})
+    if require_subkeys:
+        assert len(key.subkeys) == 2
     return key
 
 

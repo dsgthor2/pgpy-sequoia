@@ -209,9 +209,16 @@ def test_key_variants_subkeys_revocation_and_keyring(tmp_path: Path) -> None:
     assert first.fingerprint == k.fingerprint
     assert len(mapping) == 2
 
-    # add_subkey negative checks
+    # add_subkey fails closed rather than silently leaving subkeys unchanged
+    before_subkeys = len(k.subkeys)
+    assert before_subkeys == 2
     with pytest.raises(PGPInputTypeError):
         k.add_subkey("not-a-key")  # type: ignore[arg-type]
+    with pytest.raises(WontImplementError):
+        k.add_subkey(
+            PGPKey.new(PubKeyAlgorithm.RSAEncryptOrSign, 2048),
+            usage={KeyFlags.EncryptCommunications, KeyFlags.EncryptStorage},
+        )
     with pytest.raises(WontImplementError):
         k.add_subkey(
             PGPKey.new(PubKeyAlgorithm.RSAEncryptOrSign, 2048),
@@ -228,6 +235,7 @@ def test_key_variants_subkeys_revocation_and_keyring(tmp_path: Path) -> None:
         k.add_subkey(k2, usage={KeyFlags.Sign})
     with pytest.raises(WontImplementError):
         k.add_subkey(k2)
+    assert len(k.subkeys) == before_subkeys
 
     # Signed encryption via user=
     enc_signed = k2.pubkey.encrypt("signed-and-encrypted", user=k)

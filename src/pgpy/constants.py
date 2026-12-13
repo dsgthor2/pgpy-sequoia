@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from enum import Enum, Flag, IntEnum
+from enum import Enum, Flag, IntEnum, IntFlag
 
 
 class PubKeyAlgorithm(IntEnum):
@@ -137,13 +137,156 @@ class RevocationReason(IntEnum):
     UserID = 32
 
 
+class Backend(Enum):
+    """Cryptographic backend identifiers kept for PGPy compatibility."""
+
+    Sequoia = "Sequoia"
+    OpenSSL = "OpenSSL"
+
+
+class ECPointFormat(IntEnum):
+    """OpenPGP EC point format identifiers."""
+
+    Standard = 4
+    Native = 64
+    OnlyX = 65
+    OnlyY = 66
+
+
+class Features(IntFlag):
+    """OpenPGP feature flags (RFC 4880 Section 5.2.3.24 / RFC 9580)."""
+
+    ModificationDetection = 1
+    AEAD = 2
+    Version5PublicKey = 4
+    SEIPDv2 = 8
+
+
+class ImageEncoding(IntEnum):
+    """OpenPGP image encoding identifiers (RFC 4880 Section 5.12.1)."""
+
+    Unknown = 0
+    JPEG = 1
+
+
+class KeyServerPreferences(IntFlag):
+    """OpenPGP key server preference flags (RFC 4880 Section 5.2.3.17)."""
+
+    NoModify = 128
+
+
+class NotationDataFlags(IntFlag):
+    """OpenPGP notation data flags (RFC 4880 Section 5.2.3.16)."""
+
+    HumanReadable = 128
+
+
+class PacketTag(IntEnum):
+    """OpenPGP packet tag numbers (RFC 4880 Section 4.3 / RFC 9580)."""
+
+    Invalid = 0
+    PublicKeyEncryptedSessionKey = 1
+    Signature = 2
+    SymmetricKeyEncryptedSessionKey = 3
+    OnePassSignature = 4
+    SecretKey = 5
+    PublicKey = 6
+    SecretSubKey = 7
+    CompressedData = 8
+    SymmetricallyEncryptedData = 9
+    Marker = 10
+    LiteralData = 11
+    Trust = 12
+    UserID = 13
+    PublicSubKey = 14
+    UserAttribute = 17
+    SymmetricallyEncryptedIntegrityProtectedData = 18
+    ModificationDetectionCode = 19
+    Padding = 21
+
+
+class RevocationKeyClass(IntFlag):
+    """OpenPGP designated revoker class flags (RFC 4880 Section 5.2.3.15)."""
+
+    Sensitive = 64
+    Normal = 128
+
+
+class S2KGNUExtension(IntEnum):
+    """GNU S2K dummy extension mode identifiers."""
+
+    NoSecret = 1
+    Smartcard = 2
+
+
+class SecurityIssues(IntFlag):
+    """Key/signature verification issue flags (PGPy-compatible bitmask)."""
+
+    WrongSig = 1
+    Expired = 2
+    Disabled = 4
+    Revoked = 8
+    Invalid = 16
+    BrokenAsymmetricFunc = 32
+    HashFunctionNotCollisionResistant = 64
+    HashFunctionNotSecondPreimageResistant = 128
+    AsymmetricKeyLengthIsTooShort = 256
+    InsecureCurve = 512
+    NoSelfSignature = 1024
+
+
+class String2KeyType(IntEnum):
+    """OpenPGP S2K specifier identifiers (RFC 4880 Section 3.7 / RFC 9580)."""
+
+    Simple = 0
+    Salted = 1
+    Reserved = 2
+    Iterated = 3
+    Argon2 = 4
+    GNUExtension = 101
+
+
+class TrustFlags(IntFlag):
+    """PGPy trust state flags."""
+
+    Revoked = 32
+    SubRevoked = 64
+    Disabled = 128
+    PendingCheck = 256
+
+
+class TrustLevel(IntEnum):
+    """OpenPGP / Web of Trust level constants."""
+
+    Unknown = 0
+    Expired = 1
+    Undefined = 2
+    Never = 3
+    Marginal = 4
+    Fully = 5
+    Ultimate = 6
+
+
 __all__ = [
+    "Backend",
     "CompressionAlgorithm",
+    "ECPointFormat",
     "EllipticCurveOID",
+    "Features",
     "HashAlgorithm",
+    "ImageEncoding",
     "KeyFlags",
+    "KeyServerPreferences",
+    "NotationDataFlags",
+    "PacketTag",
     "PubKeyAlgorithm",
+    "RevocationKeyClass",
     "RevocationReason",
+    "S2KGNUExtension",
+    "SecurityIssues",
     "SignatureType",
+    "String2KeyType",
     "SymmetricKeyAlgorithm",
+    "TrustFlags",
+    "TrustLevel",
 ]

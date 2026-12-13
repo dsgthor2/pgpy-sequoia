@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import ast
+import importlib.metadata
 import subprocess
 import sys
 from pathlib import Path
+from unittest import mock
+
+import pytest
 
 SRC_PKG = Path(__file__).resolve().parents[1] / "src" / "pgpy"
 
@@ -47,3 +51,30 @@ def test_only_engine_imports_pysequoia() -> None:
             assert imports_sq, "_engine.py must import pysequoia"
         else:
             assert not imports_sq, f"{py_file.name} must not import pysequoia directly"
+
+
+def test_mixed_pgpy_install_detection_dist_and_stale_files(tmp_path: Path) -> None:
+    import pgpy
+
+    fake_dist = mock.MagicMock()
+    fake_dist.metadata = {"Name": "PGPy"}
+    with (
+        mock.patch.object(importlib.metadata, "distributions", return_value=[fake_dist]),
+        mock.patch("pgpy.distributions", return_value=[fake_dist]),
+        pytest.raises(RuntimeError, match="pip uninstall -y PGPy"),
+    ):
+        pgpy._check_mixed_pgpy_install()
+
+    fake_pkg = tmp_path / "pgpy"
+    fake_pkg.mkdir()
+    (fake_pkg / "_curves.py").write_text("# stale legacy file", encoding="utf-8")
+    (fake_pkg / "packet").mkdir()
+    (fake_pkg / "packet" / "packets.py").write_text("# stale legacy packet", encoding="utf-8")
+    fake_init = fake_pkg / "__init__.py"
+    fake_init.write_text("# init", encoding="utf-8")
+    with (
+        mock.patch("pgpy.distributions", return_value=[]),
+        mock.patch("pgpy.__file__", str(fake_init)),
+        pytest.raises(RuntimeError, match="pip uninstall -y PGPy pgpy13 PGPym"),
+    ):
+        pgpy._check_mixed_pgpy_install()

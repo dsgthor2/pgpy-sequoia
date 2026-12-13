@@ -29,8 +29,7 @@ def _make_interop_key() -> PGPKey:
         PGPUID.new("CLI Interop", email="interop@example.org"),
         usage={KeyFlags.Certify, KeyFlags.Sign},
     )
-    sub = PGPKey.new(PubKeyAlgorithm.RSAEncryptOrSign, 2048)
-    k.add_subkey(sub, usage={KeyFlags.EncryptCommunications, KeyFlags.EncryptStorage})
+    assert len(k.subkeys) == 2
     return k
 
 

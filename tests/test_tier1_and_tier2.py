@@ -175,7 +175,9 @@ def test_tier2_subkeys_uids_revocation_and_keyring() -> None:
         usage={KeyFlags.Sign, KeyFlags.Certify},
     )
     sub = PGPKey.new(PubKeyAlgorithm.RSAEncryptOrSign, 2048)
-    k.add_subkey(sub, usage={KeyFlags.EncryptCommunications, KeyFlags.EncryptStorage})
+    assert len(k.subkeys) == 2
+    with pytest.raises(WontImplementError):
+        k.add_subkey(sub, usage={KeyFlags.EncryptCommunications, KeyFlags.EncryptStorage})
 
     assert len(k.subkeys) == 2
     for kid, sk in k.subkeys.items():
@@ -329,10 +331,13 @@ def test_downstream_call_patterns_apprise_and_edx() -> None:
         ciphers=[SymmetricKeyAlgorithm.AES256],
         compression=[CompressionAlgorithm.ZLIB],
     )
-    key.add_subkey(
-        subkey,
-        usage={KeyFlags.EncryptCommunications, KeyFlags.EncryptStorage},
-    )
+    assert len(key.subkeys) == 2
+    with pytest.raises(WontImplementError):
+        key.add_subkey(
+            subkey,
+            usage={KeyFlags.EncryptCommunications, KeyFlags.EncryptStorage},
+        )
+    assert len(key.subkeys) == 2
     assert not key.is_protected
     sig = key.sign("Alert message")
     assert key.pubkey.verify("Alert message", sig)

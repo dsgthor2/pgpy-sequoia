@@ -6,7 +6,7 @@ import contextlib
 import hashlib
 import os
 import re
-from collections import OrderedDict, namedtuple
+from collections import OrderedDict
 from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -39,65 +39,19 @@ from .errors import (
     PGPKeyLookupError,
     not_implemented,
 )
-
-sigsubj = namedtuple("sigsubj", ["by", "signature", "subject", "issues"])
-
-
-class SignatureVerification:
-    """Result object returned by ``PGPKey.verify()``.
-
-    Evaluates to ``True`` in boolean context only when at least one valid
-    signature verified and there are no bad signatures.
-    """
-
-    def __init__(self) -> None:
-        self._good: list[Any] = []
-        self._bad: list[Any] = []
-
-    def add_sigsubj(
-        self,
-        signature: PGPSignature | None,
-        by: PGPKey | None,
-        subject: Any = None,
-        issues: Any = None,
-        *,
-        good: bool = True,
-    ) -> None:
-        """Record a verified or failed signature subject entry."""
-        entry = sigsubj(by=by, signature=signature, subject=subject, issues=issues)
-        if good:
-            self._good.append(entry)
-        else:
-            self._bad.append(entry)
-
-    @property
-    def good_signatures(self) -> list[Any]:
-        """List of verified ``sigsubj`` entries."""
-        return list(self._good)
-
-    @property
-    def bad_signatures(self) -> list[Any]:
-        """List of rejected ``sigsubj`` entries."""
-        return list(self._bad)
-
-    def __bool__(self) -> bool:
-        return bool(self._good) and not bool(self._bad)
-
-    def __len__(self) -> int:
-        return len(self._good)
-
-    def __contains__(self, item: object) -> bool:
-        return any(s.signature == item or s.by == item for s in self._good)
-
-    def __repr__(self) -> str:
-        return safe_repr_omitting_secrets(
-            "SignatureVerification",
-            good=len(self._good),
-            bad=len(self._bad),
-        )
+from .types import (
+    Armorable,
+    PGPObject,
+)
+from .types import (
+    SignatureVerification as SignatureVerification,
+)
+from .types import (
+    sigsubj as sigsubj,
+)
 
 
-class PGPUID:
+class PGPUID(PGPObject):
     """PGPy-compatible User ID representation."""
 
     def __init__(
@@ -202,7 +156,7 @@ class PGPUID:
         return safe_repr_omitting_secrets("PGPUID", userid=str(self))
 
 
-class PGPSignature:
+class PGPSignature(Armorable):
     """PGPy-compatible OpenPGP signature wrapper."""
 
     def __init__(
@@ -345,7 +299,7 @@ def _build_inline_signed_bytes(payload: bytes, sig: PGPSignature) -> bytes:
     return ops_pkt + lit_pkt + sig_pkt
 
 
-class PGPMessage:
+class PGPMessage(Armorable):
     """PGPy-compatible OpenPGP message representation."""
 
     def __init__(
@@ -620,7 +574,7 @@ class PGPMessage:
         )
 
 
-class PGPKey:
+class PGPKey(Armorable):
     """PGPy-compatible OpenPGP key wrapper backed by Sequoia PGP."""
 
     def __init__(
@@ -746,66 +700,22 @@ class PGPKey:
         self._cert, self._tsk = _engine.add_user_id(self._cert, tsk, str(uid), password=pw)
 
     def add_subkey(self, key: PGPKey, **prefs: Any) -> None:
-        """Validate/map a subkey request onto Sequoia's generated certificate structure.
+        """Fail closed because ``pysequoia`` 0.1.36 cannot attach extra subkeys.
 
-        ``pysequoia.Tsk.generate`` generates a certification primary key together
-        with a signing subkey and an encryption subkey. Calls matching those
-        standard usages are validated and accepted against the existing subkeys;
-        custom/unsupported flags or mismatched algorithms raise ``WontImplementError``.
+        Keys initialized via ``add_uid()`` already include Sequoia's default
+        signing and encryption subkeys; accepting ``add_subkey()`` without
+        performing an actual key attachment would silently discard the argument.
         """
         if not isinstance(key, PGPKey):
             raise PGPInputTypeError(f"Expected PGPKey for subkey, got {type(key).__name__}")
-        cert = self._require_cert()
-        usage_raw = prefs.get("usage", set())
-        usage: set[KeyFlags] = set(usage_raw) if usage_raw else set()
-        unsupported = usage - {
-            KeyFlags.Sign,
-            KeyFlags.EncryptCommunications,
-            KeyFlags.EncryptStorage,
-        }
-        if unsupported:
-            raise not_implemented(
-                "PGPKey.add_subkey",
-                f"unsupported subkey KeyFlags: {[f.name for f in unsupported]}",
-            )
-        if key._cert is None and key._pending_alg is not None:
-            prim_alg, prim_size, _ = _engine.inspect_primary_key(cert)
-            same_family = (
-                key._pending_alg
-                in (
-                    PubKeyAlgorithm.RSAEncryptOrSign,
-                    PubKeyAlgorithm.RSAEncrypt,
-                    PubKeyAlgorithm.RSASign,
-                )
-                and prim_alg
-                in (
-                    PubKeyAlgorithm.RSAEncryptOrSign,
-                    PubKeyAlgorithm.RSAEncrypt,
-                    PubKeyAlgorithm.RSASign,
-                )
-            ) or key._pending_alg == prim_alg
-            if not same_family:
-                raise not_implemented(
-                    "PGPKey.add_subkey",
-                    "adding a subkey with a different algorithm family is not supported "
-                    "by pysequoia",
-                )
-            if isinstance(prim_size, int) and key._pending_size not in (None, prim_size):
-                raise not_implemented(
-                    "PGPKey.add_subkey",
-                    "adding a subkey with a different key size is not supported by pysequoia",
-                )
-        else:
-            raise not_implemented(
-                "PGPKey.add_subkey",
-                "attaching an already-initialized subkey is not supported by pysequoia 0.1.36",
-            )
-        if usage and not any(
-            usage <= sk.key_flags or (usage & sk.key_flags) for sk in _engine.inspect_subkeys(cert)
-        ):
-            raise not_implemented(
-                "PGPKey.add_subkey", "requested usage flags have no matching engine subkey"
-            )
+        self._require_cert()
+        del prefs
+        raise not_implemented(
+            "PGPKey.add_subkey",
+            "attaching an additional subkey is not supported by pysequoia 0.1.36; "
+            "keys initialized via add_uid() already include Sequoia's default signing "
+            "and encryption subkeys",
+        )
 
     @property
     def is_primary(self) -> bool:
